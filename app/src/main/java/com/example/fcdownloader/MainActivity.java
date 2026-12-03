@@ -126,16 +126,31 @@ public class MainActivity extends Activity {
     static final double AD_MAX_DURATION = 45;     // video < 45 detik dianggap iklan
     static final long AD_MAX_SIZE = 1500000;      // file < 1,5 MB dianggap iklan
 
+    // Periksa dokumen yang sama tepat sebelum membaca halaman atau mengirim aksi pemutar.
+    static final String VERIFICATION = "verification";
+    static final String JS_GUARD =
+            "if(window._cf_chl_opt || document.querySelector('form#challenge-form[action*=__cf_chl]'))" +
+            "return '" + VERIFICATION + "';" +
+            "var widget=Array.from(document.querySelectorAll('.cf-turnstile,iframe[src]')).some(el=>{" +
+            "var cf=el.classList.contains('cf-turnstile') || /^https:\\/\\/challenges\\.cloudflare\\.com(?::443)?\\//i.test(el.src);" +
+            "return cf && el.offsetWidth>0 && el.offsetHeight>0 && el.getClientRects().length;});" +
+            "if(widget && !Array.from(document.getElementsByName('cf-turnstile-response')).some(e=>!!e.value))" +
+            "return '" + VERIFICATION + "';";
+
+    static boolean needsVerification(String result) {
+        return ("\"" + VERIFICATION + "\"").equals(result);
+    }
+
     static final String JS_LINKS =
-            "(function(){var a=document.querySelectorAll('a[href]');var r=[];" +
+            "(function(){" + JS_GUARD + "var a=document.querySelectorAll('a[href]');var r=[];" +
             "var navSel='nav,header,footer,[class*=breadcrumb i],[id*=breadcrumb i],[class*=crumb i]';" +
             "for(var i=0;i<a.length;i++){var nv=0;try{nv=a[i].closest(navSel)?1:0;}catch(e){}" +
             "r.push([a[i].href,((a[i].innerText||a[i].title||'')+'').trim().slice(0,100),nv]);}" +
             "return r;})()";
     static final String JS_SCROLL =
-            "(function(){window.scrollTo(0,document.body.scrollHeight);return document.body.scrollHeight;})()";
+            "(function(){" + JS_GUARD + "window.scrollTo(0,document.body.scrollHeight);return document.body.scrollHeight;})()";
     static final String JS_POLL =
-            "(function(){var out={media:[],iframes:[],poster:''};" +
+            "(function(){" + JS_GUARD + "var out={media:[],iframes:[],poster:''};" +
             "function findPoster(doc){try{var v=doc.querySelectorAll('video[poster]');for(var i=0;i<v.length;i++){if(v[i].poster&&v[i].poster.indexOf('http')===0)return v[i].poster;}" +
             "var og=doc.querySelector('meta[property=\"og:image\"],meta[name=\"twitter:image\"]');if(og&&og.content&&og.content.indexOf('http')===0)return og.content;" +
             "var im=doc.querySelectorAll('img[src]');for(var j=0;j<im.length;j++){var r=im[j].getBoundingClientRect();if(r.width>=120&&r.height>=68&&im[j].src.indexOf('http')===0)return im[j].src;}}catch(e){}return '';}" +
@@ -148,7 +163,7 @@ public class MainActivity extends Activity {
             "try{if(f[j].contentDocument)scan(f[j].contentDocument);}catch(e){}}}catch(e){}}" +
             "scan(document);return out;})()";
     static final String JS_PLAY =
-            "(function(){var skips=['[class*=skip i]','[id*=skip i]','[aria-label*=skip i]','[class*=ad-close i]'];" +
+            "(function(){" + JS_GUARD + "var skips=['[class*=skip i]','[id*=skip i]','[aria-label*=skip i]','[class*=ad-close i]'];" +
             "function go(doc){try{" +
             "for(var a=0;a<skips.length;a++){var ss=doc.querySelectorAll(skips[a]);" +
             "for(var b=0;b<ss.length;b++){try{ss[b].click();}catch(e){}}}" +
@@ -161,7 +176,7 @@ public class MainActivity extends Activity {
             "go(document);return true;})()";
     // cari posisi tombol play (koordinat CSS di layar) untuk diketuk seperti jari sungguhan
     static final String JS_FIND_PLAY =
-            "(function(){var sels=['.vjs-big-play-button','.plyr__control--overlaid','.jw-display-icon-container'," +
+            "(function(){" + JS_GUARD + "if(widget)return null;var sels=['.vjs-big-play-button','.plyr__control--overlaid','.jw-display-icon-container'," +
             "'.jw-icon-display','[aria-label*=play i]','[title*=play i]','button[class*=play i]','video','iframe'," +
             "'[class*=play i]','[id*=play i]'];" +
             "var pl=document.querySelector('video, iframe, [class*=player i]');" +
@@ -217,7 +232,8 @@ public class MainActivity extends Activity {
     LinearLayout settingsBody, listBox, logPane;
     FrameLayout webFrame;
     RingView ring;
-    boolean previewOpen;
+    boolean previewOpen, mainVerification;
+    TextView browserBtn;
     static final int ST_WAIT = 0, ST_SEARCH = 1, ST_QUEUED = 2, ST_DL = 3, ST_DONE = 4, ST_FAIL = 5, ST_READY = 6;
     static final String[] PAR_NAMES = {"1 (satu per satu)", "2 sekaligus", "3 sekaligus", "5 sekaligus"};
     static final int[] PAR_VALUES = {1, 2, 3, 5};
@@ -600,6 +616,8 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams wl = new LinearLayout.LayoutParams(MATCH, dp(240));
         wl.topMargin = dp(12);
         prev.addView(webFrame, wl);
+        browserBtn = verificationButton(web);
+        prev.addView(browserBtn, Ui.fill(this, 6));
         workerBox = Ui.col(this);
         workerBox.setVisibility(View.GONE);
         prev.addView(workerBox, Ui.fill(this, 8));
@@ -1253,6 +1271,32 @@ public class MainActivity extends Activity {
         return t;
     }
 
+    TextView verificationButton(WebView view) {
+        TextView button = Ui.ghost(this, "Verifikasi macet? Buka di browser");
+        button.setVisibility(View.GONE);
+        button.setOnClickListener(v -> {
+            String url = view.getUrl();
+            if (!URLUtil.isHttpUrl(url) && !URLUtil.isHttpsUrl(url)) return;
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE));
+            } catch (android.content.ActivityNotFoundException e) {
+                setStatus("Browser untuk membuka link ini belum tersedia.", Ui.AMBER);
+            }
+        });
+        return button;
+    }
+
+    void showMainVerification(boolean waiting) {
+        if (mainVerification == waiting) return;
+        mainVerification = waiting;
+        if (waiting) {
+            setStatus("Selesaikan verifikasi Cloudflare di halaman web.", Ui.AMBER);
+        } else {
+            setStatus(mode == Mode.SCAN ? "Melanjutkan pemindaian folder." : "Mencari video di halaman.", Ui.ION);
+        }
+        refreshUi();
+    }
+
     static void detach(View v) {
         if (v != null && v.getParent() instanceof ViewGroup) ((ViewGroup) v.getParent()).removeView(v);
     }
@@ -1273,11 +1317,17 @@ public class MainActivity extends Activity {
         if (darkWeb()) {
             int maxH = 0;
             for (Worker w : workers) {
+                if (w.verifying) {
+                    workerBox.addView(w.holder, Ui.fill(this, 10));
+                    continue;
+                }
                 stage.addView(w.holder, new FrameLayout.LayoutParams(MATCH, WRAP));
                 maxH = Math.max(maxH, w.hdp);
             }
-            stage.addView(stageCover, new FrameLayout.LayoutParams(MATCH, MATCH));
-            workerBox.addView(stage, new LinearLayout.LayoutParams(MATCH, dp(maxH + 30)));
+            if (maxH > 0) {
+                stage.addView(stageCover, new FrameLayout.LayoutParams(MATCH, MATCH));
+                workerBox.addView(stage, new LinearLayout.LayoutParams(MATCH, dp(maxH + 30)));
+            }
         } else {
             for (Worker w : workers) workerBox.addView(w.holder, Ui.fill(this, 10));
         }
@@ -1618,8 +1668,10 @@ public class MainActivity extends Activity {
         pasteBtn.setAlpha(webBusy ? 0.4f : 1f);
         webFrame.setVisibility(mode == Mode.SCAN || (!webBusy && previewOpen) ? View.VISIBLE : View.GONE);
         workerBox.setVisibility(mode == Mode.CAPTURE ? View.VISIBLE : View.GONE);
-        webCover.setVisibility(darkWeb() && mode == Mode.SCAN ? View.VISIBLE : View.GONE);
-        quietMain.quiet = webBusy;  // di luar pindai/kumpul, pratinjau bisa disentuh/diketik (mis. untuk login)
+        boolean verifyMain = mainVerification && mode != Mode.CAPTURE;
+        browserBtn.setVisibility(webFrame.getVisibility() == View.VISIBLE && (sniffing || verifyMain) ? View.VISIBLE : View.GONE);
+        webCover.setVisibility(darkWeb() && mode == Mode.SCAN && !verifyMain ? View.VISIBLE : View.GONE);
+        quietMain.quiet = webBusy && !verifyMain;  // di luar pindai/kumpul, pratinjau bisa disentuh/diketik (mis. untuk login)
         previewToggle.setText(webBusy ? "Aktif" : "Tutup");
         previewToggle.setAlpha(webBusy ? 0.5f : 1f);
         sniffCard.setVisibility(sniffing && !webBusy ? View.VISIBLE : View.GONE);
@@ -2145,6 +2197,7 @@ public class MainActivity extends Activity {
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                if (!req.isForMainFrame() && Net.isVerificationResource(req.getUrl())) return false;
                 // WebView utama hanya dipakai otomatis saat memindai folder; di luar itu pengguna bebas menjelajah
                 if (mode != Mode.SCAN) return false;
                 return !isAllowed(req.getUrl().toString()); // blokir redirect iklan saat bekerja
@@ -2157,6 +2210,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                if (mode == Mode.SCAN) scanSeq++;
                 if (sniffing && mode != Mode.SCAN && url != null && !stripSlash(url).equals(stripSlash(sniffPage))) {
                     sniffPage = url;      // halaman baru: daftar deteksi dimulai dari kosong
                     sniffed.clear();
@@ -2166,11 +2220,12 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (mode == Mode.SCAN) onScanPageLoaded();
+                if (mode == Mode.SCAN && url != null && url.equals(view.getUrl())) onScanPageLoaded();
             }
 
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
+                if (Net.isVerificationResource(req.getUrl())) return null;
                 String u = req.getUrl().toString();
                 if (adBlock && !req.isForMainFrame() && isAd(u)) {
                     return new WebResourceResponse("text/plain", "utf-8", new ByteArrayInputStream(new byte[0]));
@@ -2377,6 +2432,7 @@ public class MainActivity extends Activity {
             return;
         }
         prefs.edit().putString(key("url"), url).apply();
+        mainVerification = false;
         sniffing = true;
         sniffPage = url;
         sniffed.clear();
@@ -2393,6 +2449,7 @@ public class MainActivity extends Activity {
     }
 
     void stopSniff() {
+        mainVerification = false;
         sniffing = false;
         sniffSeq++;
         sniffed.clear();
@@ -2404,10 +2461,12 @@ public class MainActivity extends Activity {
     void sniffPoll(final int s) {
         if (s != sniffSeq || !sniffing) return;
         // beberapa detik pertama: tekan play otomatis (tanpa suara) dan lewati iklan, agar video termuat
-        if (sniffPolls++ < 8 && mode != Mode.SCAN && mode != Mode.CAPTURE) web.evaluateJavascript(JS_PLAY, null);
         if (mode != Mode.SCAN && mode != Mode.CAPTURE) {
             web.evaluateJavascript(JS_POLL, v -> {
-                if (s != sniffSeq || !sniffing) return;
+                if (s != sniffSeq || !sniffing || mode == Mode.SCAN || mode == Mode.CAPTURE) return;
+                showMainVerification(needsVerification(v));
+                if (mainVerification) return;
+                if (sniffPolls++ < 8) web.evaluateJavascript(JS_PLAY, null);
                 try {
                     JSONObject jo = new JSONObject(v);
                     String pst = jo.optString("poster", "");
@@ -2666,6 +2725,8 @@ public class MainActivity extends Activity {
     }
 
     void openScanPage(String[] page) {
+        mainVerification = false;
+        scanSeq++;
         curPage = page;
         foldersScanned++;
         String where = page[1].isEmpty() ? "(folder utama)" : page[1];
@@ -2683,6 +2744,11 @@ public class MainActivity extends Activity {
     void scrollStep(final int seq, final int n, final long lastH) {
         web.evaluateJavascript(JS_SCROLL, v -> {
             if (seq != scanSeq) return;
+            showMainVerification(needsVerification(v));
+            if (mainVerification) {
+                h.postDelayed(() -> { if (seq == scanSeq) scrollStep(seq, 0, -1); }, 1500);
+                return;
+            }
             long height = -2;
             try { height = (long) Double.parseDouble(v); } catch (Exception ignored) { }
             final long hh = height;
@@ -2709,6 +2775,11 @@ public class MainActivity extends Activity {
         final int depth = Integer.parseInt(curPage[2]);
         web.evaluateJavascript(JS_LINKS, v -> {
             if (seq != scanSeq) return;
+            if (needsVerification(v)) {
+                showMainVerification(true);
+                scrollStep(seq, 0, -1);
+                return;
+            }
             if (scanTitle == null) {
                 String wt = web.getTitle();
                 if (wt != null && !wt.trim().isEmpty() && !wt.startsWith("http") && !wt.equals("about:blank")) scanTitle = wt.trim();
@@ -2772,6 +2843,7 @@ public class MainActivity extends Activity {
     }
 
     void finishScan() {
+        mainVerification = false;
         mode = Mode.IDLE;
         scanSeq++;
         if (found.isEmpty()) {
@@ -2892,6 +2964,12 @@ public class MainActivity extends Activity {
     }
 
     void updateCaptureStatus() {
+        for (Worker w : workers) {
+            if (w.verifying) {
+                setStatus("Menunggu verifikasi Cloudflare di halaman web.", Ui.AMBER);
+                return;
+            }
+        }
         int run = runningWorkers();
         setStatus("Mengumpulkan link " + Math.min(ok + fail, capTotal) + " dari " + capTotal
                 + (run > 1 ? " (" + run + " proses sekaligus)" : ""), Ui.AMBER);
@@ -2958,7 +3036,9 @@ public class MainActivity extends Activity {
     /** Satu proses pengumpul link: punya WebView dan state sendiri. */
     final class Worker {
         final int slot;
-        final WebView wv;
+        final QuietWebView wv;
+        final TextView verificationBtn;
+        boolean verifying;
         final LinearLayout holder;
         final int hdp;
         final Set<String> captured = Collections.synchronizedSet(new LinkedHashSet<String>());
@@ -2993,6 +3073,7 @@ public class MainActivity extends Activity {
             wv.setWebViewClient(new WebViewClient() {
                 @Override
                 public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                    if (!req.isForMainFrame() && Net.isVerificationResource(req.getUrl())) return false;
                     if (mode == Mode.IDLE) return false;
                     return !isAllowed(req.getUrl().toString());
                 }
@@ -3004,6 +3085,7 @@ public class MainActivity extends Activity {
 
                 @Override
                 public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
+                    if (Net.isVerificationResource(req.getUrl())) return null;
                     String u = req.getUrl().toString();
                     if (adBlock && !req.isForMainFrame() && MainActivity.isAd(u)) {
                         return new WebResourceResponse("text/plain", "utf-8", new ByteArrayInputStream(new byte[0]));
@@ -3021,6 +3103,27 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(hdp));
             wlp.topMargin = dp(4);
             holder.addView(wv, wlp);
+            verificationBtn = verificationButton(wv);
+            holder.addView(verificationBtn, Ui.fill(MainActivity.this, 4));
+        }
+
+        void showVerification(boolean waiting) {
+            if (verifying == waiting) return;
+            verifying = waiting;
+            wv.quiet = !waiting;
+            holder.setDescendantFocusability(waiting ? ViewGroup.FOCUS_AFTER_DESCENDANTS : ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+            verificationBtn.setVisibility(waiting ? View.VISIBLE : View.GONE);
+            ViewGroup.LayoutParams lp = wv.getLayoutParams();
+            lp.height = dp(waiting ? 320 : hdp);
+            wv.setLayoutParams(lp);
+            if (darkWeb()) layoutWorkers();
+            if (waiting) {
+                setState(item, ST_SEARCH, "Selesaikan verifikasi Cloudflare di halaman web");
+            } else {
+                deadline = System.currentTimeMillis() + CAPTURE_TIMEOUT_MS;
+                setState(item, ST_SEARCH, "Mencari sumber video");
+            }
+            updateCaptureStatus();
         }
 
         void release() {
@@ -3086,6 +3189,7 @@ public class MainActivity extends Activity {
         }
 
         void begin() {
+            if (verifying) showVerification(false);
             String[] v = videos.get(item);
             setState(item, ST_SEARCH, "Membuka halaman dan menekan play");
             captured.clear();
@@ -3120,7 +3224,7 @@ public class MainActivity extends Activity {
         }
 
         void onError(String desc) {
-            if (mode != Mode.CAPTURE || paused || !active) return;
+            if (mode != Mode.CAPTURE || paused || !active || verifying) return;
             if (retries < 2) {
                 retries++;
                 wl("   halaman gagal dimuat (" + desc + "), mencoba lagi (" + retries + "/2)...");
@@ -3156,6 +3260,11 @@ public class MainActivity extends Activity {
             if (sq != seq) return;
             wv.evaluateJavascript(JS_POLL, v -> {
                 if (sq != seq) return;
+                showVerification(needsVerification(v));
+                if (verifying) {
+                    h.postDelayed(() -> poll(sq), 1500);
+                    return;
+                }
                 List<String> iframes = new ArrayList<>();
                 try {
                     JSONObject o = new JSONObject(v);
@@ -3218,7 +3327,7 @@ public class MainActivity extends Activity {
 
         void tapPlay(final int sq) {
             wv.evaluateJavascript(JS_FIND_PLAY, v -> {
-                if (sq != seq) return;
+                if (sq != seq || needsVerification(v) || "null".equals(v)) return;
                 try {
                     JSONArray a = new JSONArray(v);
                     double cx = a.getDouble(0), cy = a.getDouble(1), iw = a.getDouble(2), ih = a.getDouble(3);
@@ -3229,7 +3338,7 @@ public class MainActivity extends Activity {
                     y = Math.max(2, Math.min(wv.getHeight() - 2, y));
                     nativeTap(x, y);
                 } catch (Exception e) {
-                    nativeTap(wv.getWidth() / 2f, wv.getHeight() / 2f);
+                    // Halaman dapat berpindah sebelum hasil koordinat tersedia.
                 }
             });
         }
@@ -3421,11 +3530,11 @@ public class MainActivity extends Activity {
     String pickIframe(List<String> iframes) {
         for (String s : iframes) {
             String l = s.toLowerCase();
-            if (isAd(s)) continue;
+            if (isAd(s) || Net.isVerificationResource(Uri.parse(s))) continue;
             if (l.contains("stream") || l.contains("embed") || l.contains("player")) return s;
         }
         for (String s : iframes) {
-            if (isAd(s)) continue;
+            if (isAd(s) || Net.isVerificationResource(Uri.parse(s))) continue;
             String host = Uri.parse(s).getHost();
             if (host != null && sameSite(host)) return s;
         }
@@ -3472,6 +3581,10 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        sniffSeq++;
+        scanSeq++;
+        sniffing = false;
+        if (mode == Mode.SCAN) mode = Mode.IDLE;
         KeepAliveService.stopHook = null;
         KeepAliveService.halt(this);
         releaseWorkers();
@@ -3504,7 +3617,8 @@ public class MainActivity extends Activity {
             paused = false;
             log("> Melanjutkan pengumpulan link...");
             for (Worker w : new ArrayList<>(workers)) {
-                if (w.active && w.item >= 0) w.scheduleBegin(1500);
+                if (w.active && w.verifying) w.poll(w.seq);
+                else if (w.active && w.item >= 0) w.scheduleBegin(1500);
                 else w.scheduleNext(1500);
             }
         }

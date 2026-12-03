@@ -1,6 +1,7 @@
 package com.example.fcdownloader;
 
 import android.net.Uri;
+import android.util.LruCache;
 import android.webkit.CookieManager;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -48,6 +49,15 @@ final class Net {
     static volatile boolean enabled = true;
 
     private static OkHttpClient client;
+    // Host yang meminta verifikasi memakai jaringan bawaan WebView selama sesi aplikasi.
+    private static final LruCache<String, Boolean> verificationHosts = new LruCache<>(64);
+
+    static boolean isVerificationResource(Uri uri) {
+        if (uri == null || !"https".equalsIgnoreCase(uri.getScheme())) return false;
+        String path = uri.getPath();
+        return "challenges.cloudflare.com".equalsIgnoreCase(uri.getHost())
+                || (path != null && path.startsWith("/cdn-cgi/challenge-platform/"));
+    }
 
     private Net() { }
 
@@ -129,6 +139,8 @@ final class Net {
         Uri u = req.getUrl();
         String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
         if (!scheme.equals("http") && !scheme.equals("https")) return null;
+        String host = u.getHost();
+        if (host == null || verificationHosts.get(host.toLowerCase(Locale.ROOT)) != null) return null;
         Response r = null;
         try {
             Request.Builder rb = new Request.Builder().url(u.toString()).method(method, null);
@@ -145,6 +157,12 @@ final class Net {
                 }
             }
             r = client().newCall(rb.build()).execute();
+            if ("challenge".equalsIgnoreCase(r.header("cf-mitigated"))) {
+                verificationHosts.put(host.toLowerCase(Locale.ROOT), true);
+                verificationHosts.put(r.request().url().host(), true);
+                r.close();
+                return null;
+            }
             if (req.isForMainFrame() && r.priorResponse() != null) {
                 // Halaman utama dialihkan: WebView harus pindah ke alamat akhir agar link relatif benar.
                 String target = r.request().url().toString();
