@@ -521,9 +521,9 @@ public class MainActivity extends Activity {
         pl.leftMargin = dp(6);
         lrow.addView(pasteBtn, pl);
         clearBtn = Ui.ghost(this, "Clear");
-        LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(WRAP, WRAP);
-        cl.leftMargin = dp(6);
-        lrow.addView(clearBtn, cl);
+        LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        clearLp.leftMargin = dp(6);
+        lrow.addView(clearBtn, clearLp);
         linkCard.addView(lrow, Ui.fill(this, 12));
         browseBtn = Ui.primary(this, "\u26A1  Cari video");
         linkCard.addView(browseBtn, Ui.fill(this, 14));
