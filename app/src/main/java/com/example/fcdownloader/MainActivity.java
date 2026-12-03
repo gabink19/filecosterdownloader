@@ -2225,9 +2225,10 @@ public class MainActivity extends Activity {
 
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
-                if (Net.isVerificationResource(req.getUrl())) return null;
+                boolean isVerify = Net.isVerificationResource(req.getUrl());
+                if (Net.isCloudflareChallengeHost(req.getUrl())) return null;
                 String u = req.getUrl().toString();
-                if (adBlock && !req.isForMainFrame() && isAd(u)) {
+                if (!isVerify && adBlock && !req.isForMainFrame() && isAd(u)) {
                     return new WebResourceResponse("text/plain", "utf-8", new ByteArrayInputStream(new byte[0]));
                 }
                 if (sniffing && isMediaUrl(u)) h.post(() -> onSniff(u, false));   // dipanggil di thread lain
@@ -3085,9 +3086,10 @@ public class MainActivity extends Activity {
 
                 @Override
                 public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
-                    if (Net.isVerificationResource(req.getUrl())) return null;
+                    boolean isVerify = Net.isVerificationResource(req.getUrl());
+                    if (Net.isCloudflareChallengeHost(req.getUrl())) return null;
                     String u = req.getUrl().toString();
-                    if (adBlock && !req.isForMainFrame() && MainActivity.isAd(u)) {
+                    if (!isVerify && adBlock && !req.isForMainFrame() && MainActivity.isAd(u)) {
                         return new WebResourceResponse("text/plain", "utf-8", new ByteArrayInputStream(new byte[0]));
                     }
                     note(u);
