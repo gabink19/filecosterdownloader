@@ -179,11 +179,15 @@ public class MainActivity extends Activity {
             "(function(){" + JS_GUARD + "if(widget)return null;var sels=['.vjs-big-play-button','.plyr__control--overlaid','.jw-display-icon-container'," +
             "'.jw-icon-display','[aria-label*=play i]','[title*=play i]','button[class*=play i]','video','iframe'," +
             "'[class*=play i]','[id*=play i]'];" +
-            "var pl=document.querySelector('video, iframe, [class*=player i]');" +
-            "if(pl&&pl.scrollIntoView){try{pl.scrollIntoView({block:'center'});}catch(e){}}" +
-            "function ok(r){return r.width>8&&r.height>8&&r.bottom>0&&r.right>0;}" +
+            "var pls=document.querySelectorAll('video, iframe, [class*=player i]');" +
+            "for(var p=0;p<pls.length;p++){var pr=pls[p].getBoundingClientRect();" +
+            "if(pr.width>=160&&pr.height>=90&&!/challenges\\.cloudflare\\.com/i.test(pls[p].src||'')){" +
+            "if(pls[p].scrollIntoView){try{pls[p].scrollIntoView({block:'center'});}catch(e){}}break;}}" +
+            "function ok(el,r){if(r.width<=8||r.height<=8||r.bottom<=0||r.right<=0)return false;" +
+            "if((el.tagName==='IFRAME'||el.tagName==='VIDEO')&&(r.width<160||r.height<90))return false;" +
+            "if(el.tagName==='IFRAME'&&/challenges\\.cloudflare\\.com/i.test(el.src||''))return false;return true;}" +
             "function find(doc,ox,oy){for(var i=0;i<sels.length;i++){var els=doc.querySelectorAll(sels[i]);" +
-            "for(var j=0;j<els.length;j++){var el=els[j];var r=el.getBoundingClientRect();if(!ok(r))continue;" +
+            "for(var j=0;j<els.length;j++){var el=els[j];var r=el.getBoundingClientRect();if(!ok(el,r))continue;" +
             "if(el.tagName==='IFRAME'){var d=null;try{d=el.contentDocument;}catch(e){}" +
             "if(d){var inner=find(d,ox+r.left,oy+r.top);if(inner)return inner;}}" +
             "return [ox+r.left+r.width/2,oy+r.top+r.height/2];}}return null;}" +
@@ -312,6 +316,8 @@ public class MainActivity extends Activity {
     int sniffSeq;
     String sniffPage = "", sniffOrigTitle;
     final LinkedHashMap<String, String[]> sniffed = new LinkedHashMap<>();   // url -> {jenis, ukuran, sudah ditambah}
+    final Map<String, Double> sniffDurs = new HashMap<>();
+    final Map<String, Long> sniffSizes = new HashMap<>();
     LinearLayout prevCard, sniffCard, sniffBox;
     TextView sniffTitle, browseBtn, sniffCloseBtn;
 
@@ -2228,6 +2234,8 @@ public class MainActivity extends Activity {
                 if (sniffing && mode != Mode.SCAN && url != null && !stripSlash(url).equals(stripSlash(sniffPage))) {
                     sniffPage = url;      // halaman baru: daftar deteksi dimulai dari kosong
                     sniffed.clear();
+                    sniffDurs.clear();
+                    sniffSizes.clear();
                     if (!sniffJumpedIframe) {
                         sniffAutoDownloaded = false;
                         sniffPolls = 0;
@@ -2469,6 +2477,8 @@ public class MainActivity extends Activity {
         sniffPoster = "";
         sniffPage = url;
         sniffed.clear();
+        sniffDurs.clear();
+        sniffSizes.clear();
         previewOpen = true;
         web.loadUrl(url);
         final int s = ++sniffSeq;
@@ -2488,6 +2498,8 @@ public class MainActivity extends Activity {
         sniffOrigTitle = null;
         sniffSeq++;
         sniffed.clear();
+        sniffDurs.clear();
+        sniffSizes.clear();
         renderSniff();
         refreshUi();
     }
@@ -2508,7 +2520,7 @@ public class MainActivity extends Activity {
                     JSONArray m = jo.optJSONArray("media");
                     if (m != null) for (int i = 0; i < m.length(); i++) {
                         JSONArray it = m.optJSONArray(i);
-                        if (it != null) onSniff(it.optString(0, ""), true);
+                        if (it != null) onSniff(it.optString(0, ""), true, it.optDouble(1, 0));
                     }
                     JSONArray f = jo.optJSONArray("iframes");
                     if (f != null) for (int i = 0; i < f.length(); i++) iframes.add(f.getString(i));
@@ -2521,11 +2533,11 @@ public class MainActivity extends Activity {
                 }
                 if (!sniffAutoDownloaded) {
                     sniffPolls++;
-                    if (sniffPolls <= 16) {
+                    if (sniffPolls <= 24) {
                         if (sniffPolls % 2 == 1) tapMainPlay(s);
                         else web.evaluateJavascript(JS_PLAY, null);
                     }
-                    if (!sniffJumpedIframe && sniffPolls >= 4 && sniffed.isEmpty() && !iframes.isEmpty()) {
+                    if (!sniffJumpedIframe && sniffPolls >= 4 && !hasRealSniffCandidate() && !iframes.isEmpty()) {
                         String target = pickIframe(iframes);
                         if (target != null) {
                             sniffJumpedIframe = true;
@@ -2569,26 +2581,52 @@ public class MainActivity extends Activity {
         }, 90);
     }
 
+    boolean isSniffAdLike(String u) {
+        Double d = sniffDurs.get(u);
+        Long sz = sniffSizes.get(u);
+        return (d != null && d > 0 && d < AD_MAX_DURATION) || (sz != null && sz >= 0 && sz < AD_MAX_SIZE);
+    }
+
+    boolean hasRealSniffCandidate() {
+        for (String u : sniffed.keySet()) {
+            if (!isSniffAdLike(u)) return true;
+        }
+        return false;
+    }
+
+    void tryAutoDownloadSniff(String u, int s) {
+        if (s != sniffSeq || !sniffing || sniffAutoDownloaded || isSniffAdLike(u)) return;
+        String[] entry = sniffed.get(u);
+        if (entry == null || "1".equals(entry[2])) return;
+        String title = sniffTitleFor(u);
+        if (enqueueDirect(u, web.getUrl(), title, isHls(u) ? "" : extOf(u))) {
+            entry[2] = "1";
+            sniffAutoDownloaded = true;
+            web.evaluateJavascript("document.querySelectorAll('video').forEach(v=>{try{v.pause();}catch(e){}})", null);
+            setStatus("Video asli ditemukan dan mulai diunduh: " + title, Ui.ION);
+            renderSniff();
+        }
+    }
+
     void onSniff(String u, boolean fromVideoTag) {
+        onSniff(u, fromVideoTag, 0);
+    }
+
+    void onSniff(String u, boolean fromVideoTag, double dur) {
         if (!sniffing || mode == Mode.SCAN || mode == Mode.CAPTURE || u == null || !u.startsWith("http")) return;
         if (isAd(u) || SEGMENT.matcher(u).find() || u.toLowerCase(Locale.ROOT).contains(".mpd")) return;
         if (!fromVideoTag && !isMediaUrl(u)) return;
-        if (sniffed.containsKey(u) || sniffed.size() >= MAX_SNIFF) return;
+        if (dur > 0) sniffDurs.put(u, dur);
+        final int curSeq = sniffSeq;
+        if (sniffed.containsKey(u)) {
+            if (dur >= AD_MAX_DURATION && !isSniffAdLike(u)) tryAutoDownloadSniff(u, curSeq);
+            return;
+        }
+        if (sniffed.size() >= MAX_SNIFF) return;
         String kind = isHls(u) ? "Stream HLS" : extOf(u).substring(1).toUpperCase(Locale.ROOT);
-        String[] entry = new String[]{kind, "menghitung ukuran ...", ""};
+        String[] entry = new String[]{kind, "memeriksa video ...", ""};
         sniffed.put(u, entry);
         final String ref = web.getUrl(), ua = web.getSettings().getUserAgentString();
-        if (!sniffAutoDownloaded) {
-            String title = sniffTitleFor(u);
-            if (enqueueDirect(u, ref, title, isHls(u) ? "" : extOf(u))) {
-                entry[2] = "1";
-                sniffAutoDownloaded = true;
-                web.evaluateJavascript("document.querySelectorAll('video').forEach(v=>{try{v.pause();}catch(e){}})", null);
-                setStatus("Video ditemukan dan mulai diunduh: " + title, Ui.ION);
-            }
-        } else if (mode == Mode.IDLE) {
-            setStatus(sniffed.size() + " video terdeteksi. Pilih video yang ingin diunduh di bawah.", Ui.ION);
-        }
         renderSniff();
         final String cookie = CookieManager.getInstance().getCookie(u);
         fetchRemoteThumb(u, ref, ua, cookie, sniffPoster, -1, this::renderSniff);
@@ -2596,10 +2634,15 @@ public class MainActivity extends Activity {
             bg.execute(() -> {
                 final long[] est = HlsDownloader.estimate(u, ua, ref);
                 h.post(() -> {
+                    if (curSeq != sniffSeq) return;
                     String[] e = sniffed.get(u);
                     if (e == null) return;
-                    e[1] = sizeLabel(est, true);
+                    if (est[0] >= 0) sniffSizes.put(u, est[0]);
+                    if (est[1] > 0) sniffDurs.put(u, est[1] / 1000.0);
+                    boolean adLike = isSniffAdLike(u);
+                    e[1] = sizeLabel(est, true) + (adLike ? " [iklan?]" : "");
                     renderSniff();
+                    if (!adLike) tryAutoDownloadSniff(u, curSeq);
                 });
             });
             return;
@@ -2607,10 +2650,17 @@ public class MainActivity extends Activity {
         bg.execute(() -> {
             final long sz = probeSize(u, ref, ua, cookie);
             h.post(() -> {
+                if (curSeq != sniffSeq) return;
                 String[] e = sniffed.get(u);
                 if (e == null) return;
-                e[1] = sz > 0 ? fmtSize(sz) : "ukuran tidak diketahui";
+                if (sz >= 0) sniffSizes.put(u, sz);
+                boolean adLike = isSniffAdLike(u);
+                e[1] = (sz > 0 ? fmtSize(sz) : "ukuran tidak diketahui") + (adLike ? " [iklan?]" : "");
                 renderSniff();
+                Double d = sniffDurs.get(u);
+                if (!adLike && (sz >= AD_MAX_SIZE || (d != null && d >= AD_MAX_DURATION))) {
+                    tryAutoDownloadSniff(u, curSeq);
+                }
             });
         });
     }
