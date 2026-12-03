@@ -225,7 +225,7 @@ public class MainActivity extends Activity {
 
     final Handler h = new Handler(Looper.getMainLooper());
     EditText urlInput, patternInput;
-    TextView mainBtn, secBtn, darkBtn, pasteBtn, copyLogBtn, previewToggle;
+    TextView mainBtn, secBtn, darkBtn, pasteBtn, clearBtn, copyLogBtn, previewToggle;
     TextView statusText, settingsSummary, settingsChevron, destPreview, tabVideos, tabLog, emptyList;
     TextView statFolders, statVideos, statDone, statFail;
     View statusDot;
@@ -308,9 +308,9 @@ public class MainActivity extends Activity {
     final ExecutorService dlPool = Executors.newCachedThreadPool();
 
     // mode jelajah ala IDM: halaman dibuka di pratinjau, semua video yang dimuat ikut terdeteksi
-    boolean sniffing;
+    boolean sniffing, sniffAutoDownloaded, sniffJumpedIframe;
     int sniffSeq;
-    String sniffPage = "";
+    String sniffPage = "", sniffOrigTitle;
     final LinkedHashMap<String, String[]> sniffed = new LinkedHashMap<>();   // url -> {jenis, ukuran, sudah ditambah}
     LinearLayout prevCard, sniffCard, sniffBox;
     TextView sniffTitle, browseBtn, sniffCloseBtn;
@@ -518,8 +518,12 @@ public class MainActivity extends Activity {
         lrow.addView(urlInput, Ui.weight(1));
         pasteBtn = Ui.ghost(this, "Tempel");
         LinearLayout.LayoutParams pl = new LinearLayout.LayoutParams(WRAP, WRAP);
-        pl.leftMargin = dp(8);
+        pl.leftMargin = dp(6);
         lrow.addView(pasteBtn, pl);
+        clearBtn = Ui.ghost(this, "Clear");
+        LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(WRAP, WRAP);
+        cl.leftMargin = dp(6);
+        lrow.addView(clearBtn, cl);
         linkCard.addView(lrow, Ui.fill(this, 12));
         browseBtn = Ui.primary(this, "\u26A1  Cari video");
         linkCard.addView(browseBtn, Ui.fill(this, 14));
@@ -965,6 +969,7 @@ public class MainActivity extends Activity {
         browseBtn.setOnClickListener(v -> startBrowse());
         sniffCloseBtn.setOnClickListener(v -> stopSniff());
         pasteBtn.setOnClickListener(v -> pasteLink());
+        clearBtn.setOnClickListener(v -> clearLink());
         copyLogBtn.setOnClickListener(v -> copyLog());
         shead.setOnClickListener(v -> {
             boolean open = settingsBody.getVisibility() != View.VISIBLE;
@@ -1485,6 +1490,13 @@ public class MainActivity extends Activity {
         }
     }
 
+    void clearLink() {
+        urlInput.setText("");
+        prefs.edit().remove(key("url")).apply();
+        urlInput.requestFocus();
+        setStatus("Link dihapus. Tempel link baru lalu tekan Cari video.", Ui.MUTED);
+    }
+
     void copyLog() {
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (cm != null) {
@@ -1666,6 +1678,8 @@ public class MainActivity extends Activity {
         urlInput.setEnabled(!webBusy);
         pasteBtn.setEnabled(!webBusy);
         pasteBtn.setAlpha(webBusy ? 0.4f : 1f);
+        clearBtn.setEnabled(!webBusy);
+        clearBtn.setAlpha(webBusy ? 0.4f : 1f);
         webFrame.setVisibility(mode == Mode.SCAN || (!webBusy && previewOpen) ? View.VISIBLE : View.GONE);
         workerBox.setVisibility(mode == Mode.CAPTURE ? View.VISIBLE : View.GONE);
         boolean verifyMain = mainVerification && mode != Mode.CAPTURE;
@@ -2214,6 +2228,11 @@ public class MainActivity extends Activity {
                 if (sniffing && mode != Mode.SCAN && url != null && !stripSlash(url).equals(stripSlash(sniffPage))) {
                     sniffPage = url;      // halaman baru: daftar deteksi dimulai dari kosong
                     sniffed.clear();
+                    if (!sniffJumpedIframe) {
+                        sniffAutoDownloaded = false;
+                        sniffPolls = 0;
+                        sniffOrigTitle = null;
+                    }
                     renderSniff();
                 }
             }
@@ -2422,7 +2441,7 @@ public class MainActivity extends Activity {
         return MEDIA.matcher(u).find() || VIDEO_HINT.matcher(u).find();
     }
 
-    /** Buka link di pratinjau seperti browser; semua video yang dimuat halaman dicatat dan bisa diunduh. */
+    /** Buka link di pratinjau, tekan play otomatis, ambil link video lalu langsung unduh. */
     void startBrowse() {
         if (mode == Mode.SCAN || mode == Mode.CAPTURE) return;
         String url = urlInput.getText().toString().trim();
@@ -2433,41 +2452,55 @@ public class MainActivity extends Activity {
             return;
         }
         prefs.edit().putString(key("url"), url).apply();
+        recordHistory(url, String.valueOf(u.getHost()), 1, 0, true);
+        String vpath = u.getPath();
+        if (vpath != null && DIRECT.matcher(vpath).find()) {
+            String title = stripExt(Uri.decode(lastSegment(vpath)));
+            String ref = u.getScheme() + "://" + u.getHost() + "/";
+            enqueueDirect(url, ref, title, isHls(url) ? "" : extOf(url));
+            return;
+        }
+        baseDomain = u.getHost();
         mainVerification = false;
         sniffing = true;
+        sniffAutoDownloaded = false;
+        sniffJumpedIframe = false;
+        sniffOrigTitle = null;
+        sniffPoster = "";
         sniffPage = url;
         sniffed.clear();
         previewOpen = true;
-        recordHistory(url, String.valueOf(u.getHost()), 1, 0, true);
         web.loadUrl(url);
         final int s = ++sniffSeq;
         sniffPolls = 0;
-        h.postDelayed(() -> sniffPoll(s), 2500);
+        h.postDelayed(() -> sniffPoll(s), 2000);
         renderSniff();
         refreshUi();
         mainScroll.post(() -> mainScroll.smoothScrollTo(0, prevCard.getTop()));
-        setStatus("Halaman dibuka. Putar videonya, lalu tekan Unduh di daftar Video terdeteksi.", Ui.ION);
+        setStatus("Halaman dibuka. Menekan play otomatis dan mencari link video...", Ui.ION);
     }
 
     void stopSniff() {
         mainVerification = false;
         sniffing = false;
+        sniffAutoDownloaded = false;
+        sniffJumpedIframe = false;
+        sniffOrigTitle = null;
         sniffSeq++;
         sniffed.clear();
         renderSniff();
         refreshUi();
     }
 
-    /** Baca juga sumber dari elemen video di halaman (termasuk iframe yang bisa diakses). */
+    /** Baca sumber video, tekan play otomatis (ketukan nyata & JS), dan masuki iframe video bila perlu. */
     void sniffPoll(final int s) {
         if (s != sniffSeq || !sniffing) return;
-        // beberapa detik pertama: tekan play otomatis (tanpa suara) dan lewati iklan, agar video termuat
         if (mode != Mode.SCAN && mode != Mode.CAPTURE) {
             web.evaluateJavascript(JS_POLL, v -> {
                 if (s != sniffSeq || !sniffing || mode == Mode.SCAN || mode == Mode.CAPTURE) return;
                 showMainVerification(needsVerification(v));
                 if (mainVerification) return;
-                if (sniffPolls++ < 8) web.evaluateJavascript(JS_PLAY, null);
+                List<String> iframes = new ArrayList<>();
                 try {
                     JSONObject jo = new JSONObject(v);
                     String pst = jo.optString("poster", "");
@@ -2477,10 +2510,63 @@ public class MainActivity extends Activity {
                         JSONArray it = m.optJSONArray(i);
                         if (it != null) onSniff(it.optString(0, ""), true);
                     }
+                    JSONArray f = jo.optJSONArray("iframes");
+                    if (f != null) for (int i = 0; i < f.length(); i++) iframes.add(f.getString(i));
                 } catch (Exception ignored) { }
+                if (sniffOrigTitle == null && !sniffJumpedIframe) {
+                    String wt = web.getTitle();
+                    if (wt != null && !wt.trim().isEmpty() && !wt.startsWith("http") && !wt.equals("about:blank")) {
+                        sniffOrigTitle = wt.trim();
+                    }
+                }
+                if (!sniffAutoDownloaded) {
+                    sniffPolls++;
+                    if (sniffPolls <= 16) {
+                        if (sniffPolls % 2 == 1) tapMainPlay(s);
+                        else web.evaluateJavascript(JS_PLAY, null);
+                    }
+                    if (!sniffJumpedIframe && sniffPolls >= 4 && sniffed.isEmpty() && !iframes.isEmpty()) {
+                        String target = pickIframe(iframes);
+                        if (target != null) {
+                            sniffJumpedIframe = true;
+                            Map<String, String> hdr = new HashMap<>();
+                            String cur = web.getUrl();
+                            if (cur != null) hdr.put("Referer", cur);
+                            web.loadUrl(target, hdr);
+                        }
+                    }
+                }
             });
         }
-        h.postDelayed(() -> sniffPoll(s), 2000);
+        h.postDelayed(() -> sniffPoll(s), 1800);
+    }
+
+    void tapMainPlay(final int s) {
+        web.evaluateJavascript(JS_FIND_PLAY, v -> {
+            if (s != sniffSeq || !sniffing || mainVerification || needsVerification(v) || "null".equals(v)) return;
+            try {
+                JSONArray a = new JSONArray(v);
+                double cx = a.getDouble(0), cy = a.getDouble(1), iw = a.getDouble(2), ih = a.getDouble(3);
+                if (iw <= 0 || ih <= 0) return;
+                float x = (float) (cx * web.getWidth() / iw);
+                float y = (float) (cy * web.getHeight() / ih);
+                x = Math.max(2, Math.min(web.getWidth() - 2, x));
+                y = Math.max(2, Math.min(web.getHeight() - 2, y));
+                nativeTapView(web, x, y);
+            } catch (Exception ignored) { }
+        });
+    }
+
+    void nativeTapView(final WebView view, final float x, final float y) {
+        final long t = SystemClock.uptimeMillis();
+        MotionEvent down = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0);
+        view.dispatchTouchEvent(down);
+        down.recycle();
+        h.postDelayed(() -> {
+            MotionEvent up = MotionEvent.obtain(t, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y, 0);
+            view.dispatchTouchEvent(up);
+            up.recycle();
+        }, 90);
     }
 
     void onSniff(String u, boolean fromVideoTag) {
@@ -2489,10 +2575,21 @@ public class MainActivity extends Activity {
         if (!fromVideoTag && !isMediaUrl(u)) return;
         if (sniffed.containsKey(u) || sniffed.size() >= MAX_SNIFF) return;
         String kind = isHls(u) ? "Stream HLS" : extOf(u).substring(1).toUpperCase(Locale.ROOT);
-        sniffed.put(u, new String[]{kind, "menghitung ukuran ...", ""});
-        renderSniff();
-        if (mode == Mode.IDLE) setStatus(sniffed.size() + " video terdeteksi. Pilih video yang ingin diunduh di bawah.", Ui.ION);
+        String[] entry = new String[]{kind, "menghitung ukuran ...", ""};
+        sniffed.put(u, entry);
         final String ref = web.getUrl(), ua = web.getSettings().getUserAgentString();
+        if (!sniffAutoDownloaded) {
+            String title = sniffTitleFor(u);
+            if (enqueueDirect(u, ref, title, isHls(u) ? "" : extOf(u))) {
+                entry[2] = "1";
+                sniffAutoDownloaded = true;
+                web.evaluateJavascript("document.querySelectorAll('video').forEach(v=>{try{v.pause();}catch(e){}})", null);
+                setStatus("Video ditemukan dan mulai diunduh: " + title, Ui.ION);
+            }
+        } else if (mode == Mode.IDLE) {
+            setStatus(sniffed.size() + " video terdeteksi. Pilih video yang ingin diunduh di bawah.", Ui.ION);
+        }
+        renderSniff();
         final String cookie = CookieManager.getInstance().getCookie(u);
         fetchRemoteThumb(u, ref, ua, cookie, sniffPoster, -1, this::renderSniff);
         if (isHls(u)) {
@@ -2592,6 +2689,9 @@ public class MainActivity extends Activity {
     /** Nama file dari judul halaman; kalau tidak ada, dari nama file di link. */
     String sniffTitleFor(String url) {
         String t = web.getTitle();
+        if (t == null || t.trim().isEmpty() || t.startsWith("http") || t.equals("about:blank")) {
+            t = sniffOrigTitle;
+        }
         if (t != null && !t.trim().isEmpty() && !t.startsWith("http") && !t.equals("about:blank")) {
             int n = 0;
             for (String[] e : sniffed.values()) if ("1".equals(e[2])) n++;
