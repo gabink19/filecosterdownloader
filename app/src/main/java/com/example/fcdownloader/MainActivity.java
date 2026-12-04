@@ -424,6 +424,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        installCrashRecorder();
         AppLock.install(getApplication());
         buildUi();
         setupWebView();
@@ -456,6 +457,50 @@ public class MainActivity extends Activity {
                 && System.currentTimeMillis() - prefs.getLong("updLast", 0) > UPDATE_CHECK_EVERY_MS) {
             checkUpdate(false);
         }
+        showLastCrashIfAny();
+    }
+
+    void installCrashRecorder() {
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        final Context app = getApplicationContext();
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+            try {
+                StringBuilder sb = new StringBuilder();
+                sb.append(t.getName()).append(": ").append(e).append('\n');
+                StackTraceElement[] st = e.getStackTrace();
+                for (int i = 0; i < Math.min(14, st.length); i++) {
+                    sb.append("  at ").append(st[i]).append('\n');
+                }
+                Throwable c = e.getCause();
+                if (c != null) {
+                    sb.append("Caused by: ").append(c).append('\n');
+                    StackTraceElement[] cs = c.getStackTrace();
+                    for (int i = 0; i < Math.min(8, cs.length); i++) {
+                        sb.append("  at ").append(cs[i]).append('\n');
+                    }
+                }
+                app.getSharedPreferences("fc_prefs", MODE_PRIVATE)
+                        .edit().putString("lastCrash", sb.toString()).commit();
+            } catch (Throwable ignored) { }
+            if (prev != null) prev.uncaughtException(t, e);
+        });
+    }
+
+    void showLastCrashIfAny() {
+        final String crash = getSharedPreferences("fc_prefs", MODE_PRIVATE).getString("lastCrash", null);
+        if (crash == null || crash.isEmpty()) return;
+        getSharedPreferences("fc_prefs", MODE_PRIVATE).edit().remove("lastCrash").apply();
+        log("\n[CRASH TERAKHIR]\n" + crash);
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Aplikasi sempat tertutup")
+                .setMessage(crash)
+                .setPositiveButton("Salin error", (d, w) -> {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("crash", crash));
+                    setStatus("Detail error disalin ke papan klip.", Ui.ION);
+                })
+                .setNegativeButton("Tutup", null)
+                .show();
     }
 
     @Override
@@ -4491,13 +4536,23 @@ public class MainActivity extends Activity {
         final Context app = getApplicationContext();
         bg.execute(() -> {
             final List<ConvertTask> tasks = new ArrayList<>();
-            for (String[] it : snapshot) {
-                long sz = 0;
-                try { sz = it.length > 4 ? Long.parseLong(it[4]) : 0; } catch (Exception ignored) { }
-                VideoConverter.Probe p = VideoConverter.inspect(app, it[0], it[1], sz);
-                if (p.needsConvert) {
-                    tasks.add(new ConvertTask(it[0], it[1], sz, -1, p.heavy));
+            try {
+                for (String[] it : snapshot) {
+                    long sz = 0;
+                    try { sz = it.length > 4 ? Long.parseLong(it[4]) : 0; } catch (Exception ignored) { }
+                    VideoConverter.Probe p = VideoConverter.inspect(app, it[0], it[1], sz);
+                    if (p.needsConvert) {
+                        tasks.add(new ConvertTask(it[0], it[1], sz, -1, p.heavy));
+                    }
                 }
+            } catch (Throwable t) {
+                final String err = t.toString();
+                h.post(() -> {
+                    convertScanning = false;
+                    refreshConvertBtn();
+                    setStatus("Gagal memeriksa video: " + err, Ui.PULSE);
+                });
+                return;
             }
             h.post(() -> {
                 convertScanning = false;

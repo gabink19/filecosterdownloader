@@ -29,6 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Konversi & kompresi video ke MP4 (H.264 + AAC) menggunakan Media3 Transformer.
  * - Format non-MP4 (.ts, .mkv, .webm, .flv, .3gp): langsung dikonversi/remux ke .mp4.
  * - Format MP4 berat (>720p atau bitrate tinggi >4.5 Mbps): diturunkan ke 720p H.264 + AAC agar ringan diputar.
+ * - Jika efek skalasi 720p ditolak GPU/codec perangkat, otomatis dicoba ulang tanpa efek skalasi.
  */
 final class VideoConverter {
 
@@ -60,12 +61,17 @@ final class VideoConverter {
         final AtomicBoolean cancelled = new AtomicBoolean(false);
         Transformer transformer;
         File tempFile;
+        Runnable pollTask;
 
         void cancel(Handler mainHandler) {
             cancelled.set(true);
             mainHandler.post(() -> {
+                if (pollTask != null) {
+                    mainHandler.removeCallbacks(pollTask);
+                    pollTask = null;
+                }
                 if (transformer != null) {
-                    try { transformer.cancel(); } catch (Exception ignored) { }
+                    try { transformer.cancel(); } catch (Throwable ignored) { }
                     transformer = null;
                 }
                 if (tempFile != null) {
@@ -103,9 +109,9 @@ final class VideoConverter {
             p.width = parseInt(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH));
             p.height = parseInt(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT));
             p.bitrate = parseLong(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE));
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
         } finally {
-            try { mmr.release(); } catch (Exception ignored) { }
+            try { mmr.release(); } catch (Throwable ignored) { }
         }
         p.shortSide = (p.width > 0 && p.height > 0) ? Math.min(p.width, p.height) : Math.max(p.width, p.height);
         boolean over720 = p.shortSide > MAX_LIGHT_SHORT_SIDE;
@@ -128,7 +134,8 @@ final class VideoConverter {
 
     /**
      * Mulai konversi ke MP4 (H.264 + AAC). Dipanggil dari main thread.
-     * Jika downscale720 = true, video diturunkan ke tinggi 720p agar lebih ringan.
+     * Jika downscale720 = true, video diturunkan ke tinggi 720p agar lebih ringan;
+     * bila GPU/codec gagal, otomatis dicoba ulang tanpa efek skalasi.
      */
     static Job start(
             final Context ctx,
@@ -142,17 +149,52 @@ final class VideoConverter {
             final Callback cb
     ) {
         final Job job = new Job();
-        final File tmpOut = new File(ctx.getCacheDir(), "fc_conv_" + System.currentTimeMillis() + ".mp4");
+        runAttempt(job, ctx, srcUriStr, srcName, downscale720, baseDir, sub, mainHandler, ioPool, cb);
+        return job;
+    }
+
+    private static void runAttempt(
+            final Job job,
+            final Context ctx,
+            final String srcUriStr,
+            final String srcName,
+            final boolean downscale720,
+            final String baseDir,
+            final String sub,
+            final Handler mainHandler,
+            final ExecutorService ioPool,
+            final Callback cb
+    ) {
+        final File cacheDir = ctx.getCacheDir();
+        if (cacheDir != null && !cacheDir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            cacheDir.mkdirs();
+        }
+        final File tmpOut = new File(cacheDir, "fc_conv_" + System.currentTimeMillis() + ".mp4");
         job.tempFile = tmpOut;
         final String outName = mp4FileName(srcName);
-
         final ProgressHolder ph = new ProgressHolder();
-        final Runnable[] pollRef = new Runnable[1];
+
+        final Runnable pollTask = new Runnable() {
+            @Override
+            public void run() {
+                if (job.cancelled.get() || job.transformer == null) return;
+                try {
+                    int st = job.transformer.getProgress(ph);
+                    if (st == Transformer.PROGRESS_STATE_AVAILABLE && ph.progress >= 0) {
+                        cb.onProgress(ph.progress);
+                    }
+                    mainHandler.postDelayed(this, 500);
+                } catch (Throwable ignored) { }
+            }
+        };
+        job.pollTask = pollTask;
 
         Transformer.Listener listener = new Transformer.Listener() {
             @Override
             public void onCompleted(Composition composition, ExportResult exportResult) {
-                mainHandler.removeCallbacks(pollRef[0]);
+                mainHandler.removeCallbacks(pollTask);
+                job.pollTask = null;
                 job.transformer = null;
                 if (job.cancelled.get()) {
                     //noinspection ResultOfMethodCallIgnored
@@ -182,7 +224,7 @@ final class VideoConverter {
                         mainHandler.post(() -> {
                             if (!job.cancelled.get()) cb.onDone(newUri, outName, fBytes);
                         });
-                    } catch (Exception e) {
+                    } catch (Throwable e) {
                         if (out != null && !ok) out.abort(ctx);
                         final String msg = e.getMessage() == null ? e.toString() : e.getMessage();
                         mainHandler.post(() -> {
@@ -197,13 +239,27 @@ final class VideoConverter {
 
             @Override
             public void onError(Composition composition, ExportResult exportResult, ExportException exportException) {
-                mainHandler.removeCallbacks(pollRef[0]);
+                mainHandler.removeCallbacks(pollTask);
+                job.pollTask = null;
                 job.transformer = null;
                 //noinspection ResultOfMethodCallIgnored
                 tmpOut.delete();
                 if (job.cancelled.get()) return;
-                String msg = exportException.getMessage();
-                cb.onError(msg == null || msg.isEmpty() ? "Konversi gagal" : msg);
+                if (downscale720) {
+                    // Coba ulang tanpa efek skalasi 720p bila GPU/codec perangkat menolak Presentation effect.
+                    mainHandler.post(() -> {
+                        if (!job.cancelled.get()) {
+                            runAttempt(job, ctx, srcUriStr, srcName, false, baseDir, sub, mainHandler, ioPool, cb);
+                        }
+                    });
+                    return;
+                }
+                final String msg = exportException.getMessage() == null || exportException.getMessage().isEmpty()
+                        ? exportException.getErrorCodeName()
+                        : exportException.getMessage();
+                mainHandler.post(() -> {
+                    if (!job.cancelled.get()) cb.onError(msg);
+                });
             }
         };
 
@@ -224,24 +280,25 @@ final class VideoConverter {
                 eb.setEffects(fx);
             }
             transformer.start(eb.build(), tmpOut.getAbsolutePath());
-
-            pollRef[0] = new Runnable() {
-                @Override
-                public void run() {
-                    if (job.cancelled.get() || job.transformer == null) return;
-                    int st = job.transformer.getProgress(ph);
-                    if (st == Transformer.PROGRESS_STATE_AVAILABLE && ph.progress >= 0) {
-                        cb.onProgress(ph.progress);
-                    }
-                    mainHandler.postDelayed(this, 500);
-                }
-            };
-            mainHandler.postDelayed(pollRef[0], 500);
-        } catch (Exception e) {
+            mainHandler.postDelayed(pollTask, 500);
+        } catch (Throwable e) {
+            mainHandler.removeCallbacks(pollTask);
+            job.pollTask = null;
+            job.transformer = null;
             //noinspection ResultOfMethodCallIgnored
             tmpOut.delete();
-            cb.onError(e.getMessage() == null ? e.toString() : e.getMessage());
+            if (downscale720 && !job.cancelled.get()) {
+                mainHandler.post(() -> {
+                    if (!job.cancelled.get()) {
+                        runAttempt(job, ctx, srcUriStr, srcName, false, baseDir, sub, mainHandler, ioPool, cb);
+                    }
+                });
+                return;
+            }
+            final String msg = e.getClass().getSimpleName() + ": " + (e.getMessage() == null ? "" : e.getMessage());
+            mainHandler.post(() -> {
+                if (!job.cancelled.get()) cb.onError(msg);
+            });
         }
-        return job;
     }
 }
