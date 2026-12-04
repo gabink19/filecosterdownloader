@@ -312,7 +312,7 @@ public class MainActivity extends Activity {
     final ExecutorService dlPool = Executors.newCachedThreadPool();
 
     // mode jelajah ala IDM: halaman dibuka di pratinjau, semua video yang dimuat ikut terdeteksi
-    boolean sniffing, sniffAutoDownloaded, sniffJumpedIframe;
+    boolean sniffing, sniffAutoDownloaded, sniffJumpedIframe, sniffPageLoaded;
     int sniffSeq;
     String sniffPage = "", sniffOrigTitle;
     final LinkedHashMap<String, String[]> sniffed = new LinkedHashMap<>();   // url -> {jenis, ukuran, sudah ditambah}
@@ -2223,9 +2223,21 @@ public class MainActivity extends Activity {
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
-                if (!req.isForMainFrame() && Net.isVerificationResource(req.getUrl())) return false;
-                String u = req.getUrl().toString();
-                if (sniffing && req.isForMainFrame() && adBlock && isAd(u)) return true;
+                Uri uri = req.getUrl();
+                if (!req.isForMainFrame() && Net.isVerificationResource(uri)) return false;
+                String u = uri.toString();
+                if (sniffing && req.isForMainFrame()) {
+                    String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+                    if (!scheme.equals("http") && !scheme.equals("https")) return true;
+                    if (Net.isVerificationResource(uri)) return false;
+                    if (adBlock && isAd(u)) return true;
+                    if (!sniffPageLoaded && !req.hasGesture()) {
+                        String host = uri.getHost();
+                        if (host != null && !host.isEmpty()) baseDomain = baseDomain(host);
+                        return false;
+                    }
+                    if (!isAllowed(u)) return true;
+                }
                 // WebView utama hanya dipakai otomatis saat memindai folder; di luar itu pengguna bebas menjelajah
                 if (mode != Mode.SCAN) return false;
                 return !isAllowed(u); // blokir redirect iklan saat bekerja
@@ -2255,6 +2267,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                if (sniffing && url != null && url.equals(view.getUrl())) sniffPageLoaded = true;
                 if (mode == Mode.SCAN && url != null && url.equals(view.getUrl())) onScanPageLoaded();
             }
 
@@ -2476,11 +2489,12 @@ public class MainActivity extends Activity {
             enqueueDirect(url, ref, title, isHls(url) ? "" : extOf(url));
             return;
         }
-        baseDomain = u.getHost();
+        baseDomain = baseDomain(u.getHost());
         mainVerification = false;
         sniffing = true;
         sniffAutoDownloaded = false;
         sniffJumpedIframe = false;
+        sniffPageLoaded = false;
         sniffOrigTitle = null;
         sniffPoster = "";
         sniffPage = url;
@@ -2503,6 +2517,7 @@ public class MainActivity extends Activity {
         sniffing = false;
         sniffAutoDownloaded = false;
         sniffJumpedIframe = false;
+        sniffPageLoaded = false;
         sniffOrigTitle = null;
         sniffSeq++;
         sniffed.clear();
