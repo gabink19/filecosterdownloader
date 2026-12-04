@@ -245,15 +245,15 @@ public class MainActivity extends Activity {
 
     final Handler h = new Handler(Looper.getMainLooper());
     EditText urlInput, patternInput;
-    TextView mainBtn, secBtn, darkBtn, pasteBtn, clearBtn, copyLogBtn, previewToggle;
+    TextView mainBtn, secBtn, clearScanBtn, darkBtn, pasteBtn, clearBtn, copyLogBtn, previewToggle;
     TextView statusText, settingsSummary, settingsChevron, destPreview, tabVideos, tabLog, emptyList;
     TextView statFolders, statVideos, statDone, statFail;
     View statusDot;
     LinearLayout settingsBody, listBox, logPane;
     FrameLayout webFrame;
     RingView ring;
-    boolean previewOpen, mainVerification;
-    TextView browserBtn, webBackBtn, webReloadBtn;
+    boolean previewOpen, mainVerification, webTall = true;
+    TextView browserBtn, webBackBtn, webReloadBtn, webSizeBtn;
     LinearLayout webNavBar;
     static final int ST_WAIT = 0, ST_SEARCH = 1, ST_QUEUED = 2, ST_DL = 3, ST_DONE = 4, ST_FAIL = 5, ST_READY = 6;
     static final String[] PAR_NAMES = {"1 (satu per satu)", "2 sekaligus", "3 sekaligus", "5 sekaligus"};
@@ -556,6 +556,9 @@ public class MainActivity extends Activity {
         linkCard.addView(mainBtn, Ui.fill(this, 8));
         secBtn = Ui.ghost(this, "\u27F3  Pindai ulang");
         linkCard.addView(secBtn, Ui.fill(this, 8));
+        clearScanBtn = Ui.ghost(this, "\u2715  Bersihkan hasil pindaian");
+        clearScanBtn.setVisibility(View.GONE);
+        linkCard.addView(clearScanBtn, Ui.fill(this, 8));
         singleBtn = Ui.ghost(this, "Unduh langsung (satu video)");
         singleBtn.setVisibility(View.GONE);         // digantikan oleh Cari video
         linkCard.addView(singleBtn, Ui.fill(this, 8));
@@ -639,6 +642,12 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(WRAP, WRAP);
         rlp.leftMargin = dp(8);
         webNavBar.addView(webReloadBtn, rlp);
+        webTall = prefs.getBoolean("webTall", true);
+        webSizeBtn = Ui.ghost(this, webTall ? "\u21D5 Ringkas" : "\u21D5 Besar");
+        webSizeBtn.setTextSize(12.5f);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        slp.leftMargin = dp(8);
+        webNavBar.addView(webSizeBtn, slp);
         prev.addView(webNavBar, Ui.fill(this, 8));
         webFrame = new FrameLayout(this);
         webFrame.setBackground(Ui.box(this, Color.BLACK, 10, Ui.LINE));
@@ -654,7 +663,7 @@ public class MainActivity extends Activity {
         webCover = darkCover();
         webCover.setVisibility(View.GONE);
         webFrame.addView(webCover, new FrameLayout.LayoutParams(MATCH, MATCH));
-        int webH = Math.max(dp(440), (int) (getResources().getDisplayMetrics().heightPixels * 0.62f));
+        int webH = webTall ? Math.max(dp(440), (int) (getResources().getDisplayMetrics().heightPixels * 0.62f)) : dp(240);
         LinearLayout.LayoutParams wl = new LinearLayout.LayoutParams(MATCH, webH);
         wl.topMargin = dp(8);
         prev.addView(webFrame, wl);
@@ -1005,6 +1014,7 @@ public class MainActivity extends Activity {
         });
         singleBtn.setOnClickListener(v -> startSingle());
         browseBtn.setOnClickListener(v -> startBrowse());
+        clearScanBtn.setOnClickListener(v -> clearScanResults());
         sniffCloseBtn.setOnClickListener(v -> stopSniff());
         pasteBtn.setOnClickListener(v -> pasteLink());
         clearBtn.setOnClickListener(v -> clearLink());
@@ -1033,6 +1043,11 @@ public class MainActivity extends Activity {
             sniffUserTouched = false;
             sniffPolls = 0;
             web.reload();
+        });
+        webSizeBtn.setOnClickListener(v -> {
+            webTall = !webTall;
+            prefs.edit().putBoolean("webTall", webTall).apply();
+            applyWebHeight();
         });
         android.widget.AdapterView.OnItemSelectedListener libSel = new android.widget.AdapterView.OnItemSelectedListener() {
             @Override
@@ -1548,6 +1563,57 @@ public class MainActivity extends Activity {
         setStatus("Link dihapus. Tempel link baru lalu tekan Cari video.", Ui.MUTED);
     }
 
+    void applyWebHeight() {
+        if (webFrame == null || webSizeBtn == null) return;
+        ViewGroup.LayoutParams lp = webFrame.getLayoutParams();
+        if (lp != null) {
+            lp.height = webTall
+                    ? Math.max(dp(440), (int) (getResources().getDisplayMetrics().heightPixels * 0.62f))
+                    : dp(240);
+            webFrame.setLayoutParams(lp);
+        }
+        webSizeBtn.setText(webTall ? "\u21D5 Ringkas" : "\u21D5 Besar");
+    }
+
+    void clearScanResults() {
+        if (mode != Mode.IDLE) {
+            setStatus("Hentikan proses yang berjalan dulu sebelum membersihkan hasil.", Ui.AMBER);
+            return;
+        }
+        dismissSniffDialog();
+        videos.clear();
+        found.clear();
+        allLinks.clear();
+        seenPages.clear();
+        pageQueue.clear();
+        dlQueue.clear();
+        dlSelected.clear();
+        rSizes.clear();
+        rDurs.clear();
+        thumbs.evictAll();
+        rUrl = null;
+        rRef = null;
+        rName = null;
+        vState = new int[0];
+        vPct = new int[0];
+        vNote = new String[0];
+        foldersScanned = 0;
+        ok = 0;
+        fail = 0;
+        scanTitle = null;
+        scanUrl = null;
+        sniffed.clear();
+        sniffDurs.clear();
+        sniffSizes.clear();
+        sniffPrompted.clear();
+        sniffFoundReal = false;
+        if (logView != null) logView.setText("");
+        buildRows();
+        renderSniff();
+        refreshUi();
+        setStatus("Hasil pindaian dan daftar link dibersihkan.", Ui.MUTED);
+    }
+
     void copyLog() {
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (cm != null) {
@@ -1723,6 +1789,9 @@ public class MainActivity extends Activity {
         }
         mainBtn.setVisibility(mode == Mode.DOWNLOAD && sniffing ? View.GONE : View.VISIBLE);
 
+        boolean hasClearable = mode == Mode.IDLE
+                && (!videos.isEmpty() || !found.isEmpty() || !sniffed.isEmpty() || foldersScanned > 0);
+        clearScanBtn.setVisibility(hasClearable ? View.VISIBLE : View.GONE);
         // saat mengunduh, pratinjau tetap bisa dipakai menjelajah (mode IDM) dan menambah unduhan
         boolean webBusy = mode == Mode.SCAN || mode == Mode.CAPTURE;
         browseBtn.setVisibility(webBusy ? View.GONE : View.VISIBLE);
