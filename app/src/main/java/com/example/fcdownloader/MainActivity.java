@@ -312,12 +312,14 @@ public class MainActivity extends Activity {
     final ExecutorService dlPool = Executors.newCachedThreadPool();
 
     // mode jelajah ala IDM: halaman dibuka di pratinjau, semua video yang dimuat ikut terdeteksi
-    boolean sniffing, sniffAutoDownloaded, sniffJumpedIframe, sniffPageLoaded;
+    boolean sniffing, sniffFoundReal, sniffJumpedIframe, sniffPageLoaded;
     int sniffSeq;
     String sniffPage = "", sniffOrigTitle;
     final LinkedHashMap<String, String[]> sniffed = new LinkedHashMap<>();   // url -> {jenis, ukuran, sudah ditambah}
     final Map<String, Double> sniffDurs = new HashMap<>();
     final Map<String, Long> sniffSizes = new HashMap<>();
+    final Set<String> sniffPrompted = new HashSet<>();
+    AlertDialog sniffDialog;
     LinearLayout prevCard, sniffCard, sniffBox;
     TextView sniffTitle, browseBtn, sniffCloseBtn;
 
@@ -2256,8 +2258,9 @@ public class MainActivity extends Activity {
                     sniffed.clear();
                     sniffDurs.clear();
                     sniffSizes.clear();
+                    sniffPrompted.clear();
                     if (!sniffJumpedIframe) {
-                        sniffAutoDownloaded = false;
+                        sniffFoundReal = false;
                         sniffPolls = 0;
                         sniffOrigTitle = null;
                     }
@@ -2470,7 +2473,7 @@ public class MainActivity extends Activity {
         return MEDIA.matcher(u).find() || VIDEO_HINT.matcher(u).find();
     }
 
-    /** Buka link di pratinjau, tekan play otomatis, ambil link video lalu langsung unduh. */
+    /** Buka link di pratinjau, tekan play otomatis, dan tampilkan popup saat video terdeteksi. */
     void startBrowse() {
         if (mode == Mode.SCAN || mode == Mode.CAPTURE) return;
         String url = urlInput.getText().toString().trim();
@@ -2482,17 +2485,19 @@ public class MainActivity extends Activity {
         }
         prefs.edit().putString(key("url"), url).apply();
         recordHistory(url, String.valueOf(u.getHost()), 1, 0, true);
+        dismissSniffDialog();
         String vpath = u.getPath();
         if (vpath != null && DIRECT.matcher(vpath).find()) {
             String title = stripExt(Uri.decode(lastSegment(vpath)));
             String ref = u.getScheme() + "://" + u.getHost() + "/";
-            enqueueDirect(url, ref, title, isHls(url) ? "" : extOf(url));
+            String kind = isHls(url) ? "Stream HLS" : extOf(url).substring(1).toUpperCase(Locale.ROOT);
+            showDirectVideoDialog(url, ref, title, kind);
             return;
         }
         baseDomain = baseDomain(u.getHost());
         mainVerification = false;
         sniffing = true;
-        sniffAutoDownloaded = false;
+        sniffFoundReal = false;
         sniffJumpedIframe = false;
         sniffPageLoaded = false;
         sniffOrigTitle = null;
@@ -2501,6 +2506,7 @@ public class MainActivity extends Activity {
         sniffed.clear();
         sniffDurs.clear();
         sniffSizes.clear();
+        sniffPrompted.clear();
         previewOpen = true;
         web.loadUrl(url);
         final int s = ++sniffSeq;
@@ -2509,13 +2515,14 @@ public class MainActivity extends Activity {
         renderSniff();
         refreshUi();
         mainScroll.post(() -> mainScroll.smoothScrollTo(0, prevCard.getTop()));
-        setStatus("Halaman dibuka. Menekan play otomatis dan mencari link video...", Ui.ION);
+        setStatus("Halaman dibuka. Mencari video — popup akan muncul saat video terdeteksi.", Ui.ION);
     }
 
     void stopSniff() {
+        dismissSniffDialog();
         mainVerification = false;
         sniffing = false;
-        sniffAutoDownloaded = false;
+        sniffFoundReal = false;
         sniffJumpedIframe = false;
         sniffPageLoaded = false;
         sniffOrigTitle = null;
@@ -2523,8 +2530,16 @@ public class MainActivity extends Activity {
         sniffed.clear();
         sniffDurs.clear();
         sniffSizes.clear();
+        sniffPrompted.clear();
         renderSniff();
         refreshUi();
+    }
+
+    void dismissSniffDialog() {
+        if (sniffDialog != null) {
+            try { sniffDialog.dismiss(); } catch (Exception ignored) { }
+            sniffDialog = null;
+        }
     }
 
     /** Baca sumber video, tekan play otomatis (ketukan nyata & JS), dan masuki iframe video bila perlu. */
@@ -2554,7 +2569,7 @@ public class MainActivity extends Activity {
                         sniffOrigTitle = wt.trim();
                     }
                 }
-                if (!sniffAutoDownloaded) {
+                if (!sniffFoundReal) {
                     sniffPolls++;
                     if (sniffPolls <= 24) {
                         if (sniffPolls % 2 == 1) tapMainPlay(s);
@@ -2607,18 +2622,54 @@ public class MainActivity extends Activity {
         return false;
     }
 
-    void tryAutoDownloadSniff(String u, int s) {
-        if (s != sniffSeq || !sniffing || sniffAutoDownloaded || isSniffAdLike(u)) return;
+    void showDirectVideoDialog(String url, String ref, String title, String kind) {
+        if (isFinishing() || isDestroyed()) return;
+        dismissSniffDialog();
+        setStatus("Video terdeteksi: " + title, Ui.ION);
+        sniffDialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Video terdeteksi")
+                .setMessage(title + "\n\nFormat: " + kind)
+                .setPositiveButton("Unduh", (d, w) -> enqueueDirect(url, ref, title, isHls(url) ? "" : extOf(url)))
+                .setNeutralButton("Putar", (d, w) -> {
+                    ArrayList<String> one = new ArrayList<>(), names = new ArrayList<>();
+                    one.add(url);
+                    names.add(title);
+                    PlayerActivity.open(this, one, names, 0, ref, web.getSettings().getUserAgentString());
+                })
+                .setNegativeButton("Tutup", null)
+                .show();
+    }
+
+    void showSniffDetectedDialog(String u, int s) {
+        if (s != sniffSeq || !sniffing || isSniffAdLike(u) || sniffPrompted.contains(u)) return;
+        if (isFinishing() || isDestroyed()) return;
         String[] entry = sniffed.get(u);
         if (entry == null || "1".equals(entry[2])) return;
-        String title = sniffTitleFor(u);
-        if (enqueueDirect(u, web.getUrl(), title, isHls(u) ? "" : extOf(u))) {
-            entry[2] = "1";
-            sniffAutoDownloaded = true;
-            web.evaluateJavascript("document.querySelectorAll('video').forEach(v=>{try{v.pause();}catch(e){}})", null);
-            setStatus("Video asli ditemukan dan mulai diunduh: " + title, Ui.ION);
-            renderSniff();
-        }
+        sniffPrompted.add(u);
+        sniffFoundReal = true;
+        final String ref = web.getUrl();
+        final String title = sniffTitleFor(u);
+        setStatus("Video terdeteksi: " + title + ". Pilih Unduh pada popup atau daftar di bawah.", Ui.ION);
+        if (sniffDialog != null && sniffDialog.isShowing()) return;
+        sniffDialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Video terdeteksi")
+                .setMessage(title + "\n\n" + entry[0] + " \u00B7 " + entry[1])
+                .setPositiveButton("Unduh", (d, w) -> {
+                    if (enqueueDirect(u, ref, title, isHls(u) ? "" : extOf(u))) {
+                        entry[2] = "1";
+                        web.evaluateJavascript("document.querySelectorAll('video').forEach(v=>{try{v.pause();}catch(e){}})", null);
+                        setStatus("Mengunduh video: " + title, Ui.ION);
+                        renderSniff();
+                    }
+                })
+                .setNeutralButton("Putar", (d, w) -> {
+                    ArrayList<String> one = new ArrayList<>(), names = new ArrayList<>();
+                    one.add(u);
+                    names.add(title);
+                    PlayerActivity.open(this, one, names, 0, ref, web.getSettings().getUserAgentString());
+                })
+                .setNegativeButton("Tutup", null)
+                .show();
     }
 
     void onSniff(String u, boolean fromVideoTag) {
@@ -2632,7 +2683,7 @@ public class MainActivity extends Activity {
         if (dur > 0) sniffDurs.put(u, dur);
         final int curSeq = sniffSeq;
         if (sniffed.containsKey(u)) {
-            if (dur >= AD_MAX_DURATION && !isSniffAdLike(u)) tryAutoDownloadSniff(u, curSeq);
+            if (dur >= AD_MAX_DURATION && !isSniffAdLike(u)) showSniffDetectedDialog(u, curSeq);
             return;
         }
         if (sniffed.size() >= MAX_SNIFF) return;
@@ -2655,7 +2706,7 @@ public class MainActivity extends Activity {
                     boolean adLike = isSniffAdLike(u);
                     e[1] = sizeLabel(est, true) + (adLike ? " [iklan?]" : "");
                     renderSniff();
-                    if (!adLike) tryAutoDownloadSniff(u, curSeq);
+                    if (!adLike) showSniffDetectedDialog(u, curSeq);
                 });
             });
             return;
@@ -2672,7 +2723,7 @@ public class MainActivity extends Activity {
                 renderSniff();
                 Double d = sniffDurs.get(u);
                 if (!adLike && (sz >= AD_MAX_SIZE || (d != null && d >= AD_MAX_DURATION))) {
-                    tryAutoDownloadSniff(u, curSeq);
+                    showSniffDetectedDialog(u, curSeq);
                 }
             });
         });
@@ -3746,6 +3797,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        dismissSniffDialog();
         sniffSeq++;
         scanSeq++;
         sniffing = false;
