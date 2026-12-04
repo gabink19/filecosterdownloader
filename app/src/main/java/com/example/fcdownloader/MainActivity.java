@@ -2205,6 +2205,7 @@ public class MainActivity extends Activity {
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setSupportMultipleWindows(true);
         s.setJavaScriptCanOpenWindowsAutomatically(false);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
 
@@ -2213,14 +2214,21 @@ public class MainActivity extends Activity {
             public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message msg) {
                 return false; // blokir pop-up iklan
             }
+
+            @Override
+            public Bitmap getDefaultVideoPoster() {
+                return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+            }
         });
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                 if (!req.isForMainFrame() && Net.isVerificationResource(req.getUrl())) return false;
+                String u = req.getUrl().toString();
+                if (sniffing && req.isForMainFrame() && adBlock && isAd(u)) return true;
                 // WebView utama hanya dipakai otomatis saat memindai folder; di luar itu pengguna bebas menjelajah
                 if (mode != Mode.SCAN) return false;
-                return !isAllowed(req.getUrl().toString()); // blokir redirect iklan saat bekerja
+                return !isAllowed(u); // blokir redirect iklan saat bekerja
             }
 
             @Override
@@ -2536,16 +2544,6 @@ public class MainActivity extends Activity {
                     if (sniffPolls <= 24) {
                         if (sniffPolls % 2 == 1) tapMainPlay(s);
                         else web.evaluateJavascript(JS_PLAY, null);
-                    }
-                    if (!sniffJumpedIframe && sniffPolls >= 4 && !hasRealSniffCandidate() && !iframes.isEmpty()) {
-                        String target = pickIframe(iframes);
-                        if (target != null) {
-                            sniffJumpedIframe = true;
-                            Map<String, String> hdr = new HashMap<>();
-                            String cur = web.getUrl();
-                            if (cur != null) hdr.put("Referer", cur);
-                            web.loadUrl(target, hdr);
-                        }
                     }
                 }
             });
