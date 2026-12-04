@@ -282,7 +282,7 @@ public class MainActivity extends Activity {
     boolean loadingPrefs = true;
     TextView darkOverlay;
     boolean paused;
-    CheckBox adBox, subBox, dnsBox, askDelWatchedBox;
+    CheckBox adBox, subBox, dnsBox, askDelWatchedBox, convertBox;
     Spinner saveSpin;
     EditText folderPatternInput;
     Spinner baseSpin;
@@ -358,7 +358,26 @@ public class MainActivity extends Activity {
     static final int REQ_OPEN_FILE = 5;
     static final int MAX_DOWNLOADS = 500;
     LinearLayout libraryPane, libBox, libSelBar;
-    TextView tabPlayer, libViewBtn, libOpenBtn, libSelectBtn, libCleanBtn, libSelCount, libSelAllBtn, libSelDelBtn, libSelCancelBtn;
+    TextView tabPlayer, libViewBtn, libOpenBtn, libSelectBtn, libCleanBtn, libConvertBtn, libSelCount, libSelAllBtn, libSelDelBtn, libSelCancelBtn;
+    final ArrayDeque<ConvertTask> convertQueue = new ArrayDeque<>();
+    VideoConverter.Job convertJob;
+    boolean convertActive, convertScanning;
+    int convertDone, convertTotal, convertPct;
+
+    static final class ConvertTask {
+        final String uri, name;
+        final long size;
+        final int videoIdx;
+        final boolean downscale720;
+
+        ConvertTask(String uri, String name, long size, int videoIdx, boolean downscale720) {
+            this.uri = uri;
+            this.name = name;
+            this.size = size;
+            this.videoIdx = videoIdx;
+            this.downscale720 = downscale720;
+        }
+    }
     final List<String[]> libItems = new ArrayList<>();   // {uri, nama, info}
     final Set<String> libSelected = new HashSet<>();
     int libSeq;
@@ -774,6 +793,12 @@ public class MainActivity extends Activity {
         libCleanBtn.setBackground(Ui.box(this, Ui.ABYSS, 10, Ui.PULSE));
         libCleanBtn.setVisibility(View.GONE);
         libraryPane.addView(libCleanBtn, Ui.fill(this, 8));
+        libConvertBtn = Ui.ghost(this, "\u26A1  Konversi semua ke MP4");
+        libConvertBtn.setTextSize(13);
+        libConvertBtn.setTextColor(Ui.ION);
+        libConvertBtn.setBackground(Ui.box(this, Ui.ABYSS, 10, Ui.ION));
+        libConvertBtn.setVisibility(View.GONE);
+        libraryPane.addView(libConvertBtn, Ui.fill(this, 8));
         libSelBar = Ui.row(this);
         libSelBar.setBackground(Ui.box(this, Ui.PANEL_HI, 10, Ui.ION));
         libSelBar.setPadding(dp(10), dp(8), dp(10), dp(8));
@@ -846,6 +871,9 @@ public class MainActivity extends Activity {
         askDelWatchedBox = Ui.check(this, "Tanyakan hapus video setelah ditonton >90%",
                 prefs.getBoolean("askdel90", true));
         basic.addView(askDelWatchedBox, Ui.fill(this, 4));
+        convertBox = Ui.check(this, "Otomatis konversi ke MP4 (termasuk MP4 berat)",
+                prefs.getBoolean("autoMp4", true));
+        basic.addView(convertBox, Ui.fill(this, 4));
         pageMore.addView(basic, Ui.fill(this, 14));
 
         // keamanan
@@ -1070,10 +1098,12 @@ public class MainActivity extends Activity {
         libOpenBtn.setOnClickListener(v -> openVideoFile());
         libSelectBtn.setOnClickListener(v -> setLibSelectMode(!libSelectMode));
         libCleanBtn.setOnClickListener(v -> confirmDeleteWatched90());
+        libConvertBtn.setOnClickListener(v -> onLibConvertClick());
         libSelCancelBtn.setOnClickListener(v -> setLibSelectMode(false));
         libSelAllBtn.setOnClickListener(v -> toggleSelectAllLibrary());
         libSelDelBtn.setOnClickListener(v -> confirmDeleteSelected());
         askDelWatchedBox.setOnCheckedChangeListener((bt, on) -> saveSettings());
+        convertBox.setOnCheckedChangeListener((bt, on) -> saveSettings());
         pinSetBtn.setOnClickListener(v -> showLock(PinLock.isSet(this) ? PIN_OLD_CHANGE : PIN_NEW));
         pinOffBtn.setOnClickListener(v -> showLock(PIN_OLD_REMOVE));
         updateBtn.setOnClickListener(v -> startUpdate());
@@ -1442,6 +1472,7 @@ public class MainActivity extends Activity {
                 .putBoolean("darkweb", darkWebBox.isChecked())
                 .putBoolean("autoupd", autoUpdateBox.isChecked())
                 .putBoolean("askdel90", askDelWatchedBox.isChecked())
+                .putBoolean("autoMp4", convertBox.isChecked())
                 .apply();
     }
 
@@ -2174,8 +2205,10 @@ public class MainActivity extends Activity {
                 if (fr != null) {
                     if (i < vPct.length) vPct[i] = 100;
                     if (fr.uri != null) {
+                        String savedName = fr.location == null ? name : lastSegment(fr.location);
                         doneUri.put(i, fr.uri);
-                        recordDownload(fr.uri, fr.location == null ? name : lastSegment(fr.location), fr.bytes);
+                        recordDownload(fr.uri, savedName, fr.bytes);
+                        if (convertBox.isChecked()) enqueueConvert(fr.uri, savedName, fr.bytes, i, false);
                     }
                     setState(i, ST_DONE, fmtSize(fr.bytes));
                     log("   selesai: " + fr.location);
@@ -2279,8 +2312,10 @@ public class MainActivity extends Activity {
                     try {
                         Uri fu = dm.getUriForDownloadedFile(id);
                         if (fu != null) {
+                            String savedName = rName != null && i < rName.length ? rName[i] : null;
                             doneUri.put(i, fu.toString());
-                            recordDownload(fu.toString(), rName != null && i < rName.length ? rName[i] : null, tot);
+                            recordDownload(fu.toString(), savedName, tot);
+                            if (convertBox.isChecked()) enqueueConvert(fu.toString(), savedName, tot, i, false);
                         }
                     } catch (Exception ignored) { }
                     setState(i, ST_DONE, tot > 0 ? fmtSize(tot) : "");
@@ -3928,6 +3963,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        cancelConvertQueue();
         dismissSniffDialog();
         sniffSeq++;
         scanSeq++;
@@ -4345,6 +4381,7 @@ public class MainActivity extends Activity {
             libCleanBtn.setVisibility(over90 > 0 && !libSelectMode ? View.VISIBLE : View.GONE);
             if (over90 > 0) libCleanBtn.setText("\uD83D\uDDD1  Hapus video >90% ditonton (" + over90 + ")");
         }
+        refreshConvertBtn();
         libSelectBtn.setText(libSelectMode ? "Selesai" : "Pilih");
         libSelectBtn.setTextColor(libSelectMode ? Ui.ION : Ui.TEXT);
         libSelectBtn.setBackground(Ui.box(this, libSelectMode ? Ui.ION_DEEP : Ui.PANEL, 10, libSelectMode ? Ui.ION : Ui.LINE));
@@ -4417,6 +4454,179 @@ public class MainActivity extends Activity {
     void confirmDeleteSelected() {
         if (libSelected.isEmpty()) return;
         confirmDeleteTargets(new HashSet<>(libSelected), "Hapus " + libSelected.size() + " video?");
+    }
+
+    void refreshConvertBtn() {
+        if (libConvertBtn == null) return;
+        if (convertActive || convertScanning) {
+            libConvertBtn.setVisibility(View.VISIBLE);
+            libConvertBtn.setTextColor(Ui.AMBER);
+            libConvertBtn.setBackground(Ui.box(this, Ui.ABYSS, 10, Ui.AMBER));
+            if (convertScanning) {
+                libConvertBtn.setText("Memeriksa format video ...");
+            } else {
+                int idx = Math.min(convertDone + 1, Math.max(1, convertTotal));
+                libConvertBtn.setText("\u23F9  Konversi MP4 " + idx + "/" + Math.max(1, convertTotal)
+                        + " (" + convertPct + "%) \u2014 Batal");
+            }
+            return;
+        }
+        libConvertBtn.setVisibility(!libItems.isEmpty() && !libSelectMode ? View.VISIBLE : View.GONE);
+        libConvertBtn.setTextColor(Ui.ION);
+        libConvertBtn.setBackground(Ui.box(this, Ui.ABYSS, 10, Ui.ION));
+        libConvertBtn.setText("\u26A1  Konversi semua ke MP4");
+    }
+
+    void onLibConvertClick() {
+        if (convertActive || convertScanning) {
+            cancelConvertQueue();
+            setStatus("Konversi MP4 dibatalkan.", Ui.AMBER);
+            return;
+        }
+        if (libItems.isEmpty()) return;
+        final List<String[]> snapshot = new ArrayList<>(libItems);
+        convertScanning = true;
+        refreshConvertBtn();
+        setStatus("Memeriksa " + snapshot.size() + " video untuk dikonversi ke MP4 ...", Ui.AMBER);
+        final Context app = getApplicationContext();
+        bg.execute(() -> {
+            final List<ConvertTask> tasks = new ArrayList<>();
+            for (String[] it : snapshot) {
+                long sz = 0;
+                try { sz = it.length > 4 ? Long.parseLong(it[4]) : 0; } catch (Exception ignored) { }
+                VideoConverter.Probe p = VideoConverter.inspect(app, it[0], it[1], sz);
+                if (p.needsConvert) {
+                    tasks.add(new ConvertTask(it[0], it[1], sz, -1, p.heavy));
+                }
+            }
+            h.post(() -> {
+                convertScanning = false;
+                if (tasks.isEmpty()) {
+                    refreshConvertBtn();
+                    setStatus("Semua video sudah berformat MP4 ringan.", Ui.ION);
+                    return;
+                }
+                convertQueue.addAll(tasks);
+                convertTotal += tasks.size();
+                log("\nMemulai konversi " + tasks.size() + " video ke MP4...");
+                pumpConvert();
+            });
+        });
+    }
+
+    void enqueueConvert(final String uri, final String name, final long size, final int videoIdx, final boolean force) {
+        if (uri == null || uri.isEmpty()) return;
+        final Context app = getApplicationContext();
+        bg.execute(() -> {
+            VideoConverter.Probe p = VideoConverter.inspect(app, uri, name, size);
+            if (!force && !p.needsConvert) return;
+            h.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                convertQueue.add(new ConvertTask(uri, name, size, videoIdx, p.heavy));
+                convertTotal++;
+                if (videoIdx >= 0 && videoIdx < vState.length) {
+                    setState(videoIdx, ST_DL, "Antre konversi MP4...");
+                }
+                pumpConvert();
+            });
+        });
+    }
+
+    void pumpConvert() {
+        if (convertActive) {
+            refreshConvertBtn();
+            return;
+        }
+        final ConvertTask task = convertQueue.poll();
+        if (task == null) {
+            if (convertTotal > 0) {
+                setStatus("Konversi MP4 selesai (" + convertDone + "/" + convertTotal + ").", Ui.ION);
+                convertDone = 0;
+                convertTotal = 0;
+                convertPct = 0;
+                loadLibrary();
+            }
+            refreshConvertBtn();
+            return;
+        }
+        convertActive = true;
+        convertPct = 0;
+        refreshConvertBtn();
+        String baseDir = BASE_DIRS[Math.max(0, Math.min(BASE_DIRS.length - 1, baseSpin.getSelectedItemPosition()))];
+        String sub = cleanFolder(folderInput.getText().toString());
+        log("   konversi ke MP4" + (task.downscale720 ? " (kompresi 720p)" : "") + ": " + task.name);
+        if (task.videoIdx >= 0 && task.videoIdx < vState.length) {
+            setState(task.videoIdx, ST_DL, "Konversi MP4 0%");
+        }
+        setStatus("Mengonversi ke MP4: " + task.name + " ...", Ui.AMBER);
+        convertJob = VideoConverter.start(
+                getApplicationContext(),
+                task.uri,
+                task.name,
+                task.downscale720,
+                baseDir,
+                sub,
+                h,
+                dlPool,
+                new VideoConverter.Callback() {
+                    @Override
+                    public void onProgress(int pct) {
+                        convertPct = pct;
+                        refreshConvertBtn();
+                        if (task.videoIdx >= 0 && task.videoIdx < vState.length) {
+                            setState(task.videoIdx, ST_DL, "Konversi MP4 " + pct + "%");
+                        }
+                    }
+
+                    @Override
+                    public void onDone(String newUri, String newName, long newBytes) {
+                        convertActive = false;
+                        convertJob = null;
+                        convertDone++;
+                        if (newUri != null) {
+                            recordDownload(newUri, newName, newBytes);
+                            if (!newUri.equals(task.uri)) {
+                                removeDownloads(key("downloads"), Collections.singleton(task.uri));
+                                thumbs.remove(task.uri);
+                                deleteVideoFileSilent(task.uri);
+                            }
+                            if (task.videoIdx >= 0) {
+                                doneUri.put(task.videoIdx, newUri);
+                                if (task.videoIdx < vState.length) {
+                                    setState(task.videoIdx, ST_DONE, "MP4 \u00B7 " + fmtSize(newBytes));
+                                }
+                            }
+                        }
+                        log("   konversi MP4 selesai: " + newName + " (" + fmtSize(newBytes) + ")");
+                        pumpConvert();
+                    }
+
+                    @Override
+                    public void onError(String message) {
+                        convertActive = false;
+                        convertJob = null;
+                        log("   x konversi MP4 gagal (" + task.name + "): " + message);
+                        if (task.videoIdx >= 0 && task.videoIdx < vState.length) {
+                            setState(task.videoIdx, ST_DONE, fmtSize(task.size));
+                        }
+                        pumpConvert();
+                    }
+                }
+        );
+    }
+
+    void cancelConvertQueue() {
+        convertQueue.clear();
+        convertScanning = false;
+        if (convertJob != null) {
+            convertJob.cancel(h);
+            convertJob = null;
+        }
+        convertActive = false;
+        convertDone = 0;
+        convertTotal = 0;
+        convertPct = 0;
+        refreshConvertBtn();
     }
 
     void confirmDeleteWatched90() {
