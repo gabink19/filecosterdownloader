@@ -211,6 +211,8 @@ public class MainActivity extends Activity {
      */
     static class QuietWebView extends WebView {
         volatile boolean quiet = true;
+        volatile boolean allowScroll;
+        Runnable onUserTouch;
 
         QuietWebView(Context c) {
             super(c);
@@ -225,6 +227,20 @@ public class MainActivity extends Activity {
         public boolean requestRectangleOnScreen(Rect rectangle, boolean immediate) {
             return quiet ? false : super.requestRectangleOnScreen(rectangle, immediate);
         }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            if (allowScroll && !quiet && getParent() != null) {
+                int act = ev.getActionMasked();
+                if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_MOVE) {
+                    getParent().requestDisallowInterceptTouchEvent(true);
+                    if (act == MotionEvent.ACTION_DOWN && onUserTouch != null) onUserTouch.run();
+                } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                    getParent().requestDisallowInterceptTouchEvent(false);
+                }
+            }
+            return super.onTouchEvent(ev);
+        }
     }
 
     final Handler h = new Handler(Looper.getMainLooper());
@@ -237,7 +253,8 @@ public class MainActivity extends Activity {
     FrameLayout webFrame;
     RingView ring;
     boolean previewOpen, mainVerification;
-    TextView browserBtn;
+    TextView browserBtn, webBackBtn, webReloadBtn;
+    LinearLayout webNavBar;
     static final int ST_WAIT = 0, ST_SEARCH = 1, ST_QUEUED = 2, ST_DL = 3, ST_DONE = 4, ST_FAIL = 5, ST_READY = 6;
     static final String[] PAR_NAMES = {"1 (satu per satu)", "2 sekaligus", "3 sekaligus", "5 sekaligus"};
     static final int[] PAR_VALUES = {1, 2, 3, 5};
@@ -312,7 +329,7 @@ public class MainActivity extends Activity {
     final ExecutorService dlPool = Executors.newCachedThreadPool();
 
     // mode jelajah ala IDM: halaman dibuka di pratinjau, semua video yang dimuat ikut terdeteksi
-    boolean sniffing, sniffFoundReal, sniffJumpedIframe, sniffPageLoaded;
+    boolean sniffing, sniffFoundReal, sniffJumpedIframe, sniffPageLoaded, sniffUserTouched, syntheticTap;
     int sniffSeq;
     String sniffPage = "", sniffOrigTitle;
     final LinkedHashMap<String, String[]> sniffed = new LinkedHashMap<>();   // url -> {jenis, ukuran, sudah ditambah}
@@ -613,20 +630,33 @@ public class MainActivity extends Activity {
         tl.leftMargin = dp(10);
         phead.addView(previewToggle, tl);
         prev.addView(phead);
+        webNavBar = Ui.row(this);
+        webBackBtn = Ui.ghost(this, "\u2190 Kembali");
+        webBackBtn.setTextSize(12.5f);
+        webNavBar.addView(webBackBtn, new LinearLayout.LayoutParams(WRAP, WRAP));
+        webReloadBtn = Ui.ghost(this, "\u27F3 Muat ulang");
+        webReloadBtn.setTextSize(12.5f);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        rlp.leftMargin = dp(8);
+        webNavBar.addView(webReloadBtn, rlp);
+        prev.addView(webNavBar, Ui.fill(this, 8));
         webFrame = new FrameLayout(this);
         webFrame.setBackground(Ui.box(this, Color.BLACK, 10, Ui.LINE));
         webFrame.setPadding(dp(1), dp(1), dp(1), dp(1));
         webFrame.setClipToOutline(true);
         quietMain = new QuietWebView(this);
         quietMain.quiet = false;
+        quietMain.allowScroll = true;
+        quietMain.onUserTouch = () -> { if (!syntheticTap) sniffUserTouched = true; };
         web = quietMain;
         web.setBackgroundColor(Color.BLACK);
         webFrame.addView(web, new FrameLayout.LayoutParams(MATCH, MATCH));
         webCover = darkCover();
         webCover.setVisibility(View.GONE);
         webFrame.addView(webCover, new FrameLayout.LayoutParams(MATCH, MATCH));
-        LinearLayout.LayoutParams wl = new LinearLayout.LayoutParams(MATCH, dp(240));
-        wl.topMargin = dp(12);
+        int webH = Math.max(dp(440), (int) (getResources().getDisplayMetrics().heightPixels * 0.62f));
+        LinearLayout.LayoutParams wl = new LinearLayout.LayoutParams(MATCH, webH);
+        wl.topMargin = dp(8);
         prev.addView(webFrame, wl);
         browserBtn = verificationButton(web);
         prev.addView(browserBtn, Ui.fill(this, 6));
@@ -990,6 +1020,19 @@ public class MainActivity extends Activity {
             if (sniffing) stopSniff();
             web.loadUrl("about:blank");
             refreshUi();
+        });
+        webBackBtn.setOnClickListener(v -> {
+            if (mode == Mode.SCAN || mode == Mode.CAPTURE) return;
+            if (web.canGoBack()) {
+                web.goBack();
+                refreshWebNav();
+            }
+        });
+        webReloadBtn.setOnClickListener(v -> {
+            if (mode == Mode.SCAN || mode == Mode.CAPTURE) return;
+            sniffUserTouched = false;
+            sniffPolls = 0;
+            web.reload();
         });
         android.widget.AdapterView.OnItemSelectedListener libSel = new android.widget.AdapterView.OnItemSelectedListener() {
             @Override
@@ -1689,6 +1732,8 @@ public class MainActivity extends Activity {
         clearBtn.setEnabled(!webBusy);
         clearBtn.setAlpha(webBusy ? 0.4f : 1f);
         webFrame.setVisibility(mode == Mode.SCAN || (!webBusy && previewOpen) ? View.VISIBLE : View.GONE);
+        webNavBar.setVisibility(!webBusy && previewOpen ? View.VISIBLE : View.GONE);
+        refreshWebNav();
         workerBox.setVisibility(mode == Mode.CAPTURE ? View.VISIBLE : View.GONE);
         boolean verifyMain = mainVerification && mode != Mode.CAPTURE;
         browserBtn.setVisibility(webFrame.getVisibility() == View.VISIBLE && (sniffing || verifyMain) ? View.VISIBLE : View.GONE);
@@ -2255,22 +2300,26 @@ public class MainActivity extends Activity {
                 if (mode == Mode.SCAN) scanSeq++;
                 if (sniffing && mode != Mode.SCAN && url != null && !stripSlash(url).equals(stripSlash(sniffPage))) {
                     sniffPage = url;      // halaman baru: daftar deteksi dimulai dari kosong
+                    sniffPageLoaded = false;
                     sniffed.clear();
                     sniffDurs.clear();
                     sniffSizes.clear();
                     sniffPrompted.clear();
                     if (!sniffJumpedIframe) {
                         sniffFoundReal = false;
+                        sniffUserTouched = false;
                         sniffPolls = 0;
                         sniffOrigTitle = null;
                     }
                     renderSniff();
                 }
+                refreshWebNav();
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
                 if (sniffing && url != null && url.equals(view.getUrl())) sniffPageLoaded = true;
+                refreshWebNav();
                 if (mode == Mode.SCAN && url != null && url.equals(view.getUrl())) onScanPageLoaded();
             }
 
@@ -2500,6 +2549,7 @@ public class MainActivity extends Activity {
         sniffFoundReal = false;
         sniffJumpedIframe = false;
         sniffPageLoaded = false;
+        sniffUserTouched = false;
         sniffOrigTitle = null;
         sniffPoster = "";
         sniffPage = url;
@@ -2525,6 +2575,7 @@ public class MainActivity extends Activity {
         sniffFoundReal = false;
         sniffJumpedIframe = false;
         sniffPageLoaded = false;
+        sniffUserTouched = false;
         sniffOrigTitle = null;
         sniffSeq++;
         sniffed.clear();
@@ -2533,6 +2584,13 @@ public class MainActivity extends Activity {
         sniffPrompted.clear();
         renderSniff();
         refreshUi();
+    }
+
+    void refreshWebNav() {
+        if (webBackBtn == null || web == null) return;
+        boolean canBack = web.canGoBack();
+        webBackBtn.setEnabled(canBack);
+        webBackBtn.setAlpha(canBack ? 1f : 0.4f);
     }
 
     void dismissSniffDialog() {
@@ -2569,9 +2627,9 @@ public class MainActivity extends Activity {
                         sniffOrigTitle = wt.trim();
                     }
                 }
-                if (!sniffFoundReal) {
+                if (!sniffFoundReal && !sniffUserTouched) {
                     sniffPolls++;
-                    if (sniffPolls <= 24) {
+                    if (sniffPolls <= 12) {
                         if (sniffPolls % 2 == 1) tapMainPlay(s);
                         else web.evaluateJavascript(JS_PLAY, null);
                     }
@@ -2600,11 +2658,15 @@ public class MainActivity extends Activity {
     void nativeTapView(final WebView view, final float x, final float y) {
         final long t = SystemClock.uptimeMillis();
         MotionEvent down = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0);
+        syntheticTap = true;
         view.dispatchTouchEvent(down);
+        syntheticTap = false;
         down.recycle();
         h.postDelayed(() -> {
             MotionEvent up = MotionEvent.obtain(t, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y, 0);
+            syntheticTap = true;
             view.dispatchTouchEvent(up);
+            syntheticTap = false;
             up.recycle();
         }, 90);
     }
@@ -5118,7 +5180,10 @@ public class MainActivity extends Activity {
         }
         if (libSelectMode) setLibSelectMode(false);
         else if (darkOverlay.getVisibility() == View.VISIBLE) setDark(false);
-        else if (mode == Mode.IDLE && web.canGoBack()) web.goBack();
+        else if (previewOpen && mode != Mode.SCAN && mode != Mode.CAPTURE && web.canGoBack()) {
+            web.goBack();
+            refreshWebNav();
+        }
         else super.onBackPressed();
     }
 }
