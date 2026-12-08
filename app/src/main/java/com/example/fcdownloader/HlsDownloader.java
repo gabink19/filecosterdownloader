@@ -3,10 +3,12 @@ package com.example.fcdownloader;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
+import android.database.Cursor;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.webkit.CookieManager;
 
@@ -480,9 +482,13 @@ final class HlsDownloader {
         Uri uri;
         File file;
         String label;
+        boolean isMediaStore;
 
         static Out open(Context ctx, String baseDir, String sub, String name, String mime) throws IOException {
             Out o = new Out();
+            if (baseDir != null && baseDir.startsWith("content://")) {
+                return openSaf(ctx, Uri.parse(baseDir), sub, name, mime);
+            }
             String rel = baseDir + (sub == null || sub.isEmpty() ? "" : "/" + sub);
             o.label = rel + "/" + name;
             if (Build.VERSION.SDK_INT >= 29) {
@@ -497,6 +503,7 @@ final class HlsDownloader {
                         : MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
                 o.uri = cr.insert(coll, cv);
                 if (o.uri == null) throw new IOException("tidak bisa membuat file di " + rel);
+                o.isMediaStore = true;
                 o.os = cr.openOutputStream(o.uri);
                 if (o.os == null) {
                     cr.delete(o.uri, null, null);
@@ -520,7 +527,7 @@ final class HlsDownloader {
 
         void commit(Context ctx) throws IOException {
             os.close();
-            if (uri != null) {
+            if (isMediaStore && uri != null) {
                 ContentValues cv = new ContentValues();
                 cv.put(MediaStore.MediaColumns.IS_PENDING, 0);
                 ctx.getContentResolver().update(uri, cv, null, null);
@@ -533,9 +540,77 @@ final class HlsDownloader {
         void abort(Context ctx) {
             try { os.close(); } catch (Exception ignored) { }
             try {
-                if (uri != null) ctx.getContentResolver().delete(uri, null, null);
-                else if (file != null && !file.delete()) file.deleteOnExit();
+                if (uri != null) {
+                    if (isMediaStore) ctx.getContentResolver().delete(uri, null, null);
+                    else DocumentsContract.deleteDocument(ctx.getContentResolver(), uri);
+                } else if (file != null && !file.delete()) {
+                    file.deleteOnExit();
+                }
             } catch (Exception ignored) { }
+        }
+
+        private static Out openSaf(Context ctx, Uri treeUri, String sub, String name, String mime) throws IOException {
+            ContentResolver cr = ctx.getContentResolver();
+            String docId = DocumentsContract.getTreeDocumentId(treeUri);
+            Uri dirUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+            if (sub != null && !sub.isEmpty()) {
+                for (String part : sub.split("/")) {
+                    if (part.isEmpty()) continue;
+                    Uri existing = findSafChild(cr, treeUri, docId, part, true);
+                    if (existing != null) {
+                        dirUri = existing;
+                        docId = DocumentsContract.getDocumentId(existing);
+                    } else {
+                        Uri created = DocumentsContract.createDocument(cr, dirUri,
+                                DocumentsContract.Document.MIME_TYPE_DIR, part);
+                        if (created == null) throw new IOException("tidak bisa membuat folder " + part);
+                        dirUri = created;
+                        docId = DocumentsContract.getDocumentId(created);
+                    }
+                }
+            }
+            String finalName = name;
+            int dot = name.lastIndexOf('.');
+            for (int k = 1; k < 100 && findSafChild(cr, treeUri, docId, finalName, false) != null; k++) {
+                finalName = dot > 0
+                        ? name.substring(0, dot) + " (" + k + ")" + name.substring(dot)
+                        : name + " (" + k + ")";
+            }
+            Uri fileUri = DocumentsContract.createDocument(cr, dirUri, mime, finalName);
+            if (fileUri == null) throw new IOException("tidak bisa membuat file di folder custom");
+            OutputStream os = cr.openOutputStream(fileUri);
+            if (os == null) {
+                try { DocumentsContract.deleteDocument(cr, fileUri); } catch (Exception ignored) { }
+                throw new IOException("tidak bisa menulis file di folder custom");
+            }
+            Out o = new Out();
+            o.uri = fileUri;
+            o.os = os;
+            o.label = (sub == null || sub.isEmpty() ? "" : sub + "/") + finalName;
+            return o;
+        }
+
+        private static Uri findSafChild(ContentResolver cr, Uri treeUri, String parentDocId,
+                                        String displayName, boolean wantDir) {
+            Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+            String[] cols = {
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+            };
+            try (Cursor c = cr.query(childrenUri, cols, null, null, null)) {
+                if (c == null) return null;
+                while (c.moveToNext()) {
+                    String name = c.getString(1);
+                    if (!displayName.equals(name)) continue;
+                    String mime = c.getString(2);
+                    boolean isDir = DocumentsContract.Document.MIME_TYPE_DIR.equals(mime);
+                    if (isDir == wantDir) {
+                        return DocumentsContract.buildDocumentUriUsingTree(treeUri, c.getString(0));
+                    }
+                }
+            } catch (Exception ignored) { }
+            return null;
         }
     }
 }

@@ -198,7 +198,8 @@ public class MainActivity extends Activity {
             "Folder di dalam folder (ikuti struktur subfolder)",
             "Hanya satu folder (semua video jadi satu)",
             "Tanpa folder (langsung di folder utama)"};
-    static final String[] BASE_NAMES = {"Download", "Movies", "DCIM"};
+    static final int REQ_CUSTOM_FOLDER = 1002;
+    static final String[] BASE_NAMES = {"Download", "Movies", "DCIM", "Folder Custom..."};
     static final String[] BASE_DIRS = {Environment.DIRECTORY_DOWNLOADS, Environment.DIRECTORY_MOVIES,
             Environment.DIRECTORY_DCIM};
 
@@ -1215,7 +1216,22 @@ public class MainActivity extends Activity {
             @Override
             public void onNothingSelected(android.widget.AdapterView<?> parent) { }
         };
-        baseSpin.setOnItemSelectedListener(sel);
+        baseSpin.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(android.widget.AdapterView<?> parent, View view, int pos, long id) {
+                if (pos == 3 && prefs.getString("customTreeUri", "").isEmpty()) {
+                    pickCustomFolder();
+                }
+                updateSettingsSummary();
+                saveSettings();
+            }
+
+            @Override
+            public void onNothingSelected(android.widget.AdapterView<?> parent) { }
+        });
+        destPreview.setOnClickListener(v -> {
+            if (baseSpin.getSelectedItemPosition() == 3) pickCustomFolder();
+        });
         saveSpin.setOnItemSelectedListener(sel);
         parSpin.setOnItemSelectedListener(sel);
         colSpin.setOnItemSelectedListener(sel);
@@ -1354,9 +1370,13 @@ public class MainActivity extends Activity {
         folderInput.setEnabled(m != 2);
         folderInput.setAlpha(m == 2 ? 0.4f : 1f);
         String where = destLabel();
-        String example = BASE_NAMES[baseSpin.getSelectedItemPosition()];
+        int bpos = baseSpin.getSelectedItemPosition();
+        String example = bpos == 3
+                ? prefs.getString("customTreeName", "Folder Custom")
+                : BASE_NAMES[bpos];
         String sub = targetSub("Drama");
-        destPreview.setText("Contoh hasil: " + example + (sub.isEmpty() ? "" : "/" + sub) + "/001 - Judul video.mp4");
+        destPreview.setText("Contoh hasil: " + example + (sub.isEmpty() ? "" : "/" + sub)
+                + "/001 - Judul video.mp4" + (bpos == 3 ? "  (ketuk untuk ganti)" : ""));
         settingsSummary.setText((subBox.isChecked() ? "Termasuk subfolder" : "Hanya folder ini")
                 + ", simpan ke " + where + (adBox.isChecked() ? ", iklan diblokir" : "")
                 + ", kumpul " + collectParallel() + " proses.");
@@ -2208,7 +2228,7 @@ public class MainActivity extends Activity {
     void beginHls(final int i) {
         final String url = rUrl[i], ref = rRef[i], name = rName[i];
         final String ua = web.getSettings().getUserAgentString();
-        final String baseDir = BASE_DIRS[baseSpin.getSelectedItemPosition()];
+        final String baseDir = selectedBaseDir();
         final String sub = targetSub(videos.get(i)[2]);
         final AtomicBoolean cancel = new AtomicBoolean(false);
         final android.content.Context app = getApplicationContext();
@@ -4607,7 +4627,7 @@ public class MainActivity extends Activity {
         convertActive = true;
         convertPct = 0;
         refreshConvertBtn();
-        String baseDir = BASE_DIRS[Math.max(0, Math.min(BASE_DIRS.length - 1, baseSpin.getSelectedItemPosition()))];
+        String baseDir = selectedBaseDir();
         String sub = cleanFolder(folderInput.getText().toString());
         log("   konversi ke MP4" + (task.downscale720 ? " (kompresi 720p)" : "") + ": " + task.name);
         if (task.videoIdx >= 0 && task.videoIdx < vState.length) {
@@ -4715,7 +4735,7 @@ public class MainActivity extends Activity {
             WatchStore.Entry e = WatchStore.get(this, it[0]);
             final boolean done = e != null && e.done;
             String[] opts = {done ? "Tandai belum ditonton" : "Tandai sudah ditonton", "Putar dari awal",
-                    "Pilih beberapa", "Hapus dari daftar", "Hapus dari daftar dan storage"};
+                    "Konversi ke MP4", "Pilih beberapa", "Hapus dari daftar", "Hapus dari daftar dan storage"};
             new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                     .setTitle(it[1])
                     .setItems(opts, (d, w) -> {
@@ -4730,6 +4750,13 @@ public class MainActivity extends Activity {
                             return;
                         }
                         if (w == 2) {
+                            long sz = 0;
+                            try { sz = it.length > 4 ? Long.parseLong(it[4]) : 0; } catch (Exception ignored) { }
+                            setStatus("Mengonversi " + it[1] + " ke MP4...", Ui.AMBER);
+                            enqueueConvert(it[0], it[1], sz, -1, true);
+                            return;
+                        }
+                        if (w == 3) {
                             libSelected.add(it[0]);
                             setLibSelectMode(true);
                             return;
@@ -4737,7 +4764,7 @@ public class MainActivity extends Activity {
                         Set<String> one = new HashSet<>();
                         one.add(it[0]);
                         removeDownloads(key("downloads"), one);
-                        if (w == 4) deleteVideoFile(it[0]);
+                        if (w == 5) deleteVideoFile(it[0]);
                         thumbs.remove(it[0]);
                         loadLibrary();
                     })
@@ -5087,9 +5114,57 @@ public class MainActivity extends Activity {
         }
     }
 
+    String selectedBaseDir() {
+        int pos = baseSpin.getSelectedItemPosition();
+        if (pos == 3) {
+            String tree = prefs.getString("customTreeUri", "");
+            if (!tree.isEmpty()) return tree;
+            return BASE_DIRS[0];
+        }
+        return BASE_DIRS[Math.max(0, Math.min(BASE_DIRS.length - 1, pos))];
+    }
+
+    void pickCustomFolder() {
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(i, REQ_CUSTOM_FOLDER);
+        } catch (Exception e) {
+            setStatus("Tidak bisa membuka pemilih folder: " + e.getMessage(), Ui.PULSE);
+        }
+    }
+
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        if (req == REQ_CUSTOM_FOLDER) {
+            if (res == RESULT_OK && data != null && data.getData() != null) {
+                Uri treeUri = data.getData();
+                int flags = data.getFlags()
+                        & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                if (flags == 0) {
+                    flags = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+                }
+                try {
+                    getContentResolver().takePersistableUriPermission(treeUri, flags);
+                } catch (Exception ignored) { }
+                String seg = treeUri.getLastPathSegment();
+                String name = seg != null && seg.contains(":") ? seg.substring(seg.lastIndexOf(':') + 1) : seg;
+                if (name == null || name.isEmpty()) name = "Folder Custom";
+                prefs.edit()
+                        .putString("customTreeUri", treeUri.toString())
+                        .putString("customTreeName", name)
+                        .apply();
+                updateSettingsSummary();
+                saveSettings();
+                setStatus("Folder custom dipilih: " + name, Ui.ION);
+            } else if (prefs.getString("customTreeUri", "").isEmpty()) {
+                baseSpin.setSelection(0);
+            }
+            return;
+        }
         if (req != REQ_OPEN_FILE || res != RESULT_OK || data == null || data.getData() == null) return;
         Uri u = data.getData();
         ArrayList<String> one = new ArrayList<>(), names = new ArrayList<>();
