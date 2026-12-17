@@ -279,6 +279,7 @@ public class MainActivity extends Activity {
     static final int REC_MAX = 4;       // batas atas untuk angka rekomendasi otomatis
     final ArrayDeque<Integer> dlQueue = new ArrayDeque<>();
     static final String ALREADY_DOWNLOADED = "Sudah pernah diunduh";
+    final Map<Integer, Map<String, String>> rHeaders = new HashMap<>();
     String[] rUrl, rRef, rName;   // link unduhan yang sudah terkumpul (tahap 1)
     TextView singleBtn;
     TextView batteryStatus, batteryBtn;
@@ -1624,6 +1625,7 @@ public class MainActivity extends Activity {
         videos.clear();
         doneUri.clear();
         rSizes.clear();
+        rHeaders.clear();
         rDurs.clear();
         rPoster.clear();
         dlSelected.clear();
@@ -1689,6 +1691,7 @@ public class MainActivity extends Activity {
         dlQueue.clear();
         dlSelected.clear();
         rSizes.clear();
+        rHeaders.clear();
         rDurs.clear();
         thumbs.evictAll();
         rUrl = null;
@@ -2294,8 +2297,10 @@ public class MainActivity extends Activity {
                 }
             }
             DownloadManager.Request r = new DownloadManager.Request(Uri.parse(rUrl[i]));
-            r.addRequestHeader("User-Agent", web.getSettings().getUserAgentString());
-            r.addRequestHeader("Referer", rRef[i]);
+            Map<String, String> headers = rHeaders.getOrDefault(i, Collections.emptyMap());
+            r.addRequestHeader("User-Agent", headers.getOrDefault("User-Agent", web.getSettings().getUserAgentString()));
+            if (rRef[i] != null) r.addRequestHeader("Referer", rRef[i]);
+            if (headers.containsKey("Origin")) r.addRequestHeader("Origin", headers.get("Origin"));
             String cookie = CookieManager.getInstance().getCookie(rUrl[i]);
             if (cookie != null) r.addRequestHeader("Cookie", cookie);
             r.setTitle(name);
@@ -2321,7 +2326,8 @@ public class MainActivity extends Activity {
      */
     void beginHls(final int i, String sourceKey, String mediaKey) {
         final String url = rUrl[i], ref = rRef[i], name = rName[i];
-        final String ua = web.getSettings().getUserAgentString();
+        final String ua = rHeaders.getOrDefault(i, Collections.emptyMap())
+                .getOrDefault("User-Agent", web.getSettings().getUserAgentString());
         final String baseDir = selectedBaseDir();
         final String sub = targetSub(videos.get(i)[2]);
         final AtomicBoolean cancel = new AtomicBoolean(false);
@@ -2492,8 +2498,27 @@ public class MainActivity extends Activity {
                     scanDownloaded(cLu >= 0 ? cur.getString(cLu) : null);
                     finished.add(id);
                 } else if (stt == DownloadManager.STATUS_FAILED) {
-                    setState(i, ST_FAIL, "Unduhan gagal (kode " + cur.getInt(cRe) + ")");
-                    log("   x unduhan gagal: video " + (i + 1) + " (kode " + cur.getInt(cRe) + ")");
+                    int reason = cur.getInt(cRe);
+                    String message;
+                    switch (reason) {
+                        case 401:
+                        case 403:
+                        case 404:
+                        case 410:
+                            message = "Link ditolak atau sudah kedaluwarsa. Ambil ulang link";
+                            break;
+                        case DownloadManager.ERROR_FILE_ALREADY_EXISTS:
+                            message = "File dengan nama yang sama sudah ada di folder tujuan";
+                            break;
+                        case DownloadManager.ERROR_INSUFFICIENT_SPACE:
+                            message = "Ruang penyimpanan tidak cukup";
+                            break;
+                        default:
+                            message = "Unduhan gagal";
+                    }
+                    String detail = message + " (kode " + reason + ")";
+                    setState(i, ST_FAIL, detail);
+                    log("   x video " + (i + 1) + ": " + detail);
                     finished.add(id);
                 } else {
                     active = true;
@@ -2640,13 +2665,14 @@ public class MainActivity extends Activity {
 
     /** Hitung ukuran & ambil thumbnail link yang sudah terkumpul (di latar belakang), lalu tampilkan di daftar sebelum diunduh. */
     void measureLater(final int i, final String media, final String referer, final String name) {
-        final String ua = web.getSettings().getUserAgentString();
+        final Map<String, String> headers = rHeaders.getOrDefault(i, Collections.emptyMap());
+        final String ua = headers.getOrDefault("User-Agent", web.getSettings().getUserAgentString());
         final String cookie = CookieManager.getInstance().getCookie(media);
         final boolean hls = isHls(media);
         final String poster = rPoster.get(i);
         bg.execute(() -> {
             final long[] est = hls ? HlsDownloader.estimate(media, ua, referer)
-                    : new long[]{probeSize(media, referer, ua, cookie), -1};
+                    : new long[]{probeSize(media, referer, ua, cookie, headers.get("Origin")), -1};
             h.post(() -> {
                 if (i >= vState.length || vState[i] != ST_READY || rUrl == null || i >= rUrl.length || !media.equals(rUrl[i])) return;
                 if (est[0] > 0) rSizes.put(i, est[0]);
@@ -3252,6 +3278,7 @@ public class MainActivity extends Activity {
         videos.clear();
         doneUri.clear();
         rSizes.clear();
+        rHeaders.clear();
         rDurs.clear();
         rPoster.clear();
         dlSelected.clear();
@@ -3599,7 +3626,7 @@ public class MainActivity extends Activity {
         boolean verifying;
         final LinearLayout holder;
         final int hdp;
-        final Set<String> captured = Collections.synchronizedSet(new LinkedHashSet<String>());
+        final Map<String, Map<String, String>> captured = Collections.synchronizedMap(new LinkedHashMap<>());
         final LinkedHashMap<String, Double> cand = new LinkedHashMap<>();
         final Set<String> readyUrls = new HashSet<>();
         final Set<String> allowed = new HashSet<>();
@@ -3649,13 +3676,13 @@ public class MainActivity extends Activity {
                     if (!isVerify && adBlock && !req.isForMainFrame() && MainActivity.isAd(u)) {
                         return new WebResourceResponse("text/plain", "utf-8", new ByteArrayInputStream(new byte[0]));
                     }
-                    note(u);
+                    note(u, req.getRequestHeaders());
                     return Net.fetch(req);      // lewat DNS Google; null = jaringan bawaan WebView
                 }
 
                 @Override
                 public void onLoadResource(WebView view, String url) {
-                    note(url);
+                    note(url, null);
                 }
             });
             hdp = Math.max(120, Math.min(240, 480 / Math.max(1, total)));
@@ -3705,9 +3732,26 @@ public class MainActivity extends Activity {
             return sameSite(host) || allowed.contains(host);
         }
 
-        void note(String u) {
-            if (mode == Mode.CAPTURE && active && isMediaUrl(u) && !u.toLowerCase(Locale.ROOT).contains(".mpd")) {
-                captured.add(u);
+        void note(String url, Map<String, String> requestHeaders) {
+            if (mode != Mode.CAPTURE || !active || !isMediaUrl(url)
+                    || url.toLowerCase(Locale.ROOT).contains(".mpd")) return;
+
+            synchronized (captured) {
+                if (requestHeaders == null) {
+                    captured.putIfAbsent(url, Collections.emptyMap());
+                    return;
+                }
+                Map<String, String> headers = new HashMap<>();
+                for (Map.Entry<String, String> entry : requestHeaders.entrySet()) {
+                    String name = entry.getKey();
+                    String value = entry.getValue();
+                    if (value == null || value.isEmpty()) continue;
+                    if ("Referer".equalsIgnoreCase(name)) headers.put("Referer", value);
+                    if ("User-Agent".equalsIgnoreCase(name)) headers.put("User-Agent", value);
+                    if ("Origin".equalsIgnoreCase(name)) headers.put("Origin", value);
+                }
+                if (!headers.isEmpty()) captured.put(url, headers);
+                else captured.putIfAbsent(url, Collections.emptyMap());
             }
         }
 
@@ -3838,7 +3882,7 @@ public class MainActivity extends Activity {
                     if (f != null) for (int i = 0; i < f.length(); i++) iframes.add(f.getString(i));
                 } catch (Exception ignored) { }
                 List<String> net;
-                synchronized (captured) { net = new ArrayList<>(captured); }
+                synchronized (captured) { net = new ArrayList<>(captured.keySet()); }
                 for (String u : net) addCandidate(u, 0, 0);
                 pollCount++;
                 long now = System.currentTimeMillis();
@@ -3942,13 +3986,20 @@ public class MainActivity extends Activity {
             final String referer = wv.getUrl();
             final String ua = wv.getSettings().getUserAgentString();
             final List<String> cookies = new ArrayList<>();
-            for (String u : urls) cookies.add(CookieManager.getInstance().getCookie(u));
+            final List<Map<String, String>> headers = new ArrayList<>();
+            for (String url : urls) {
+                cookies.add(CookieManager.getInstance().getCookie(url));
+                headers.add(captured.getOrDefault(url, Collections.emptyMap()));
+            }
             wl("   memeriksa " + urls.size() + " kandidat...");
             setState(item, ST_SEARCH, "Memeriksa " + urls.size() + " kandidat video");
             bg.execute(() -> {
                 final long[] sizes = new long[urls.size()];
                 for (int i = 0; i < urls.size(); i++) {
-                    sizes[i] = isHls(urls.get(i)) ? -1 : probeSize(urls.get(i), referer, ua, cookies.get(i));
+                    Map<String, String> request = headers.get(i);
+                    sizes[i] = isHls(urls.get(i)) ? -1 : probeSize(urls.get(i),
+                            request.getOrDefault("Referer", referer), request.getOrDefault("User-Agent", ua),
+                            cookies.get(i), request.get("Origin"));
                 }
                 h.post(() -> { if (sq == seq) choose(urls, durs, sizes, referer); });
             });
@@ -3998,7 +4049,9 @@ public class MainActivity extends Activity {
         /** Tahap 1: simpan link video yang berhasil ditemukan (beserta ukurannya). Pengunduhan baru dimulai di tahap 2. */
         void storeLink(String media, String referer, long size) {
             String[] v = videos.get(item);
-            if (referer == null) referer = v[0];
+            Map<String, String> headers = captured.getOrDefault(media, Collections.emptyMap());
+            referer = headers.getOrDefault("Referer", referer == null ? v[0] : referer);
+            rHeaders.put(item, headers);
             String title = !v[1].isEmpty() ? v[1]
                     : (pageTitle != null ? pageTitle : (wv.getTitle() == null ? "video" : wv.getTitle()));
             String prefix = videos.size() > 1 ? String.format("%03d - ", item + 1) : "";
@@ -4014,7 +4067,7 @@ public class MainActivity extends Activity {
             if (size > 0) {
                 rSizes.put(item, size);
                 setState(item, ST_READY, name);
-                final String ua = wv.getSettings().getUserAgentString();
+                final String ua = headers.getOrDefault("User-Agent", wv.getSettings().getUserAgentString());
                 final String ck = CookieManager.getInstance().getCookie(media);
                 fetchRemoteThumb(media, referer, ua, ck, pagePoster, item, null);
             } else {
@@ -4061,6 +4114,10 @@ public class MainActivity extends Activity {
 
 
     static long probeSize(String url, String referer, String ua, String cookie) {
+        return probeSize(url, referer, ua, cookie, null);
+    }
+
+    static long probeSize(String url, String referer, String ua, String cookie, String origin) {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(url).openConnection();
@@ -4071,6 +4128,7 @@ public class MainActivity extends Activity {
             c.setRequestProperty("User-Agent", ua);
             if (referer != null) c.setRequestProperty("Referer", referer);
             if (cookie != null) c.setRequestProperty("Cookie", cookie);
+            if (origin != null) c.setRequestProperty("Origin", origin);
             int code = c.getResponseCode();
             if (code >= 400) return -1;
             String cr = c.getHeaderField("Content-Range");
@@ -5182,6 +5240,7 @@ public class MainActivity extends Activity {
             rUrl = null;
             doneUri.clear();
             rSizes.clear();
+            rHeaders.clear();
             rDurs.clear();
             rPoster.clear();
             dlSelected.clear();
