@@ -71,15 +71,20 @@ final class HlsDownloader {
     static final long MAX_PLAYLIST = 8L * 1024 * 1024, MAX_SEGMENT = 512L * 1024 * 1024;
     static final Pattern ATTR = Pattern.compile("([A-Z0-9-]+)=(\"[^\"]*\"|[^,]*)");
 
-    final String ua, referer;
+    final String ua, referer, origin;
     final AtomicBoolean cancel;
     final Listener ls;
     final Map<String, byte[]> keys = new HashMap<>();
     long chosenBandwidth = -1;     // BANDWIDTH varian yang dipilih pickVariant
 
     HlsDownloader(String ua, String referer, AtomicBoolean cancel, Listener ls) {
+        this(ua, referer, null, cancel, ls);
+    }
+
+    HlsDownloader(String ua, String referer, String origin, AtomicBoolean cancel, Listener ls) {
         this.ua = ua;
         this.referer = referer;
+        this.origin = origin;
         this.cancel = cancel;
         this.ls = ls;
     }
@@ -366,20 +371,15 @@ final class HlsDownloader {
     }
 
     byte[] fetch(String url, long off, long len, long cap) throws IOException {
-        URL u = new URL(url);
-        String proto = u.getProtocol();
-        if (!"http".equals(proto) && !"https".equals(proto)) throw new IOException("alamat bukan http/https");
-        HttpURLConnection c = (HttpURLConnection) u.openConnection();
+        String range = (off >= 0 && len > 0) ? ("bytes=" + off + "-" + (off + len - 1)) : null;
+        HttpURLConnection c = openFollowingRedirects(url, ua, referer, origin, range);
         try {
-            c.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            c.setReadTimeout(READ_TIMEOUT_MS);
-            c.setInstanceFollowRedirects(true);
-            if (ua != null) c.setRequestProperty("User-Agent", ua);
-            if (referer != null) c.setRequestProperty("Referer", referer);
-            String cookie = CookieManager.getInstance().getCookie(url);
-            if (cookie != null) c.setRequestProperty("Cookie", cookie);
-            if (off >= 0 && len > 0) c.setRequestProperty("Range", "bytes=" + off + "-" + (off + len - 1));
             int code = c.getResponseCode();
+            if ((code == 400 || code == 403) && origin != null) {
+                c.disconnect();
+                c = openFollowingRedirects(url, ua, referer, null, range);
+                code = c.getResponseCode();
+            }
             if (code >= 400) throw new IOException("HTTP " + code);
             try (InputStream in = c.getInputStream()) {
                 ByteArrayOutputStream bo = new ByteArrayOutputStream();
@@ -397,6 +397,48 @@ final class HlsDownloader {
         } finally {
             c.disconnect();
         }
+    }
+
+    static HttpURLConnection openFollowingRedirects(String startUrl, String ua, String referer,
+                                                    String origin, String range) throws IOException {
+        String curUrl = startUrl;
+        for (int hop = 0; hop < 6; hop++) {
+            URL u = new URL(curUrl);
+            String proto = u.getProtocol();
+            if (!"http".equals(proto) && !"https".equals(proto)) {
+                throw new IOException("alamat bukan http/https");
+            }
+            HttpURLConnection c = (HttpURLConnection) u.openConnection();
+            c.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            c.setReadTimeout(READ_TIMEOUT_MS);
+            c.setInstanceFollowRedirects(false);
+            c.setRequestProperty("Accept", "*/*");
+            if (ua != null && !ua.isEmpty()) c.setRequestProperty("User-Agent", ua);
+            if (referer != null && !referer.isEmpty()) c.setRequestProperty("Referer", referer);
+            if (origin != null && !origin.isEmpty()) c.setRequestProperty("Origin", origin);
+            String cookie = CookieManager.getInstance().getCookie(curUrl);
+            if ((cookie == null || cookie.isEmpty()) && referer != null && !referer.isEmpty()) {
+                try {
+                    String h1 = u.getHost(), h2 = new URL(referer).getHost();
+                    if (h1 != null && h2 != null && (h1.equalsIgnoreCase(h2)
+                            || h1.toLowerCase(Locale.ROOT).endsWith("." + h2.toLowerCase(Locale.ROOT)))) {
+                        cookie = CookieManager.getInstance().getCookie(referer);
+                    }
+                } catch (Exception ignored) { }
+            }
+            if (cookie != null && !cookie.isEmpty()) c.setRequestProperty("Cookie", cookie);
+            if (range != null && !range.isEmpty()) c.setRequestProperty("Range", range);
+            int code = c.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = c.getHeaderField("Location");
+                c.disconnect();
+                if (loc == null || loc.isEmpty()) throw new IOException("redirect tanpa lokasi (HTTP " + code + ")");
+                curUrl = new URL(u, loc).toString();
+                continue;
+            }
+            return c;
+        }
+        throw new IOException("terlalu banyak pengalihan (redirect)");
     }
 
     /** Pilih varian dengan BANDWIDTH tertinggi dari playlist master. */

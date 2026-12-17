@@ -2282,42 +2282,76 @@ public class MainActivity extends Activity {
             beginHls(i, sourceKey, mediaKey);
             return;
         }
-        String name = rName[i];
-        try {
-            long existing = sourceRecord > 0 ? sourceRecord : mediaRecord;
-            if (existing > 0) {
-                try (Cursor row = dm.query(new DownloadManager.Query().setFilterById(existing))) {
-                    if (row == null) throw new IllegalStateException("status unduhan belum bisa diperiksa");
-                    if (row.moveToFirst() && row.getInt(row.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-                            != DownloadManager.STATUS_FAILED) {
-                        dlMap.put(existing, i);
-                        setState(i, ST_QUEUED, name);
-                        return;
+        beginDirect(i, sourceKey, mediaKey);
+    }
+
+    /**
+     * Unduh file video langsung (MP4/WebM/MKV/dll.) di latar belakang menggunakan DirectDownloader
+     * agar tahan redirect lintas protokol, fallback header Referer/Origin/Cookie, resume, dan
+     * mendukung folder custom (SAF) maupun MediaStore.
+     */
+    void beginDirect(final int i, String sourceKey, String mediaKey) {
+        final String url = rUrl[i], ref = rRef[i], name = rName[i];
+        Map<String, String> headers = rHeaders.getOrDefault(i, Collections.emptyMap());
+        final String ua = headers.getOrDefault("User-Agent", web.getSettings().getUserAgentString());
+        final String origin = headers.get("Origin");
+        final String baseDir = selectedBaseDir();
+        final String sub = targetSub(videos.get(i)[2]);
+        final AtomicBoolean cancel = new AtomicBoolean(false);
+        final android.content.Context app = getApplicationContext();
+        hlsJobs.put(i, cancel);
+        setState(i, ST_QUEUED, name);
+        log("   mulai unduh: " + name);
+        dlPool.execute(() -> {
+            HlsDownloader.Result res = null;
+            String err = null;
+            try {
+                res = new DirectDownloader(ua, ref, origin, cancel, new DirectDownloader.Listener() {
+                    long lastPost;
+
+                    @Override
+                    public void onProgress(long downloaded, long total) {
+                        long now = SystemClock.uptimeMillis();
+                        if ((total <= 0 || downloaded < total) && now - lastPost < 500) return;
+                        lastPost = now;
+                        h.post(() -> {
+                            if (hlsJobs.get(i) != cancel || i >= vPct.length) return;
+                            vPct[i] = total > 0 ? (int) (downloaded * 100 / total) : -1;
+                            String note = total > 0
+                                    ? fmtSize(downloaded) + " dari " + fmtSize(total)
+                                    : fmtSize(downloaded);
+                            setState(i, ST_DL, note);
+                        });
                     }
-                }
+                }).run(app, url, baseDir, sub, name);
+                rememberCompletedDownload(sourceKey, mediaKey);
+            } catch (Exception e) {
+                err = e.getMessage() == null ? e.toString() : e.getMessage();
             }
-            DownloadManager.Request r = new DownloadManager.Request(Uri.parse(rUrl[i]));
-            Map<String, String> headers = rHeaders.getOrDefault(i, Collections.emptyMap());
-            r.addRequestHeader("User-Agent", headers.getOrDefault("User-Agent", web.getSettings().getUserAgentString()));
-            if (rRef[i] != null) r.addRequestHeader("Referer", rRef[i]);
-            if (headers.containsKey("Origin")) r.addRequestHeader("Origin", headers.get("Origin"));
-            String cookie = CookieManager.getInstance().getCookie(rUrl[i]);
-            if (cookie != null) r.addRequestHeader("Cookie", cookie);
-            r.setTitle(name);
-            r.setDescription("Filecoster Downloader");
-            r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_HIDDEN);   // kemajuan hanya tampil di dalam aplikasi
-            String sub = targetSub(videos.get(i)[2]);
-            r.setDestinationInExternalPublicDir(BASE_DIRS[baseSpin.getSelectedItemPosition()],
-                    sub.isEmpty() ? name : sub + "/" + name);
-            long id = dm.enqueue(r);
-            prefs.edit().putLong(sourceKey, id).putLong(mediaKey, id).apply();
-            dlMap.put(id, i);
-            setState(i, ST_QUEUED, name);
-            log("   mulai unduh: " + name);
-        } catch (Exception e) {
-            setState(i, ST_FAIL, "gagal memulai unduhan: " + e.getMessage());
-            log("   x gagal memulai unduhan " + name + ": " + e.getMessage());
-        }
+            final HlsDownloader.Result fr = res;
+            final String fe = err;
+            h.post(() -> {
+                if (hlsJobs.get(i) != cancel) return;      // aplikasi ditutup / dibatalkan
+                hlsJobs.remove(i);
+                if (fr != null) {
+                    if (i < vPct.length) vPct[i] = 100;
+                    if (fr.uri != null) {
+                        String savedName = fr.location == null ? name : lastSegment(fr.location);
+                        doneUri.put(i, fr.uri);
+                        recordDownload(fr.uri, savedName, fr.bytes);
+                        if (convertBox.isChecked()) enqueueConvert(fr.uri, savedName, fr.bytes, i, false);
+                    }
+                    setState(i, ST_DONE, fmtSize(fr.bytes));
+                    log("   selesai: " + fr.location);
+                } else {
+                    setState(i, ST_FAIL, fe);
+                    log("   x video " + (i + 1) + ": " + fe);
+                }
+                updateHistoryResult();
+                pump();
+                refreshUi();
+            });
+        });
     }
 
     /**
@@ -2326,8 +2360,9 @@ public class MainActivity extends Activity {
      */
     void beginHls(final int i, String sourceKey, String mediaKey) {
         final String url = rUrl[i], ref = rRef[i], name = rName[i];
-        final String ua = rHeaders.getOrDefault(i, Collections.emptyMap())
-                .getOrDefault("User-Agent", web.getSettings().getUserAgentString());
+        Map<String, String> headers = rHeaders.getOrDefault(i, Collections.emptyMap());
+        final String ua = headers.getOrDefault("User-Agent", web.getSettings().getUserAgentString());
+        final String origin = headers.get("Origin");
         final String baseDir = selectedBaseDir();
         final String sub = targetSub(videos.get(i)[2]);
         final AtomicBoolean cancel = new AtomicBoolean(false);
@@ -2339,7 +2374,7 @@ public class MainActivity extends Activity {
             HlsDownloader.Result res = null;
             String err = null;
             try {
-                res = new HlsDownloader(ua, ref, cancel, new HlsDownloader.Listener() {
+                res = new HlsDownloader(ua, ref, origin, cancel, new HlsDownloader.Listener() {
                     long lastPost;
 
                     @Override
