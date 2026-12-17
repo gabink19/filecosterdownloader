@@ -76,6 +76,7 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.Date;
@@ -90,6 +91,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -276,6 +278,7 @@ public class MainActivity extends Activity {
     static final int MAX_COLLECT = 6;   // batas pilihan di pengaturan (6 diberi peringatan)
     static final int REC_MAX = 4;       // batas atas untuk angka rekomendasi otomatis
     final ArrayDeque<Integer> dlQueue = new ArrayDeque<>();
+    static final String ALREADY_DOWNLOADED = "Sudah pernah diunduh";
     String[] rUrl, rRef, rName;   // link unduhan yang sudah terkumpul (tahap 1)
     TextView singleBtn;
     TextView batteryStatus, batteryBtn;
@@ -1604,7 +1607,7 @@ public class MainActivity extends Activity {
 
     /** Unduh satu video langsung dari link halaman video (atau link file .mp4), tanpa memindai folder. */
     void startSingle() {
-        if (mode != Mode.IDLE) return;
+        if (mode != Mode.IDLE || waitForActiveDownloads()) return;
         String url = urlInput.getText().toString().trim();
         Uri u = Uri.parse(url);
         if (u.getHost() == null || !(url.startsWith("http://") || url.startsWith("https://"))) {
@@ -1672,6 +1675,7 @@ public class MainActivity extends Activity {
     }
 
     void clearScanResults() {
+        if (waitForActiveDownloads()) return;
         if (mode != Mode.IDLE) {
             setStatus("Hentikan proses yang berjalan dulu sebelum membersihkan hasil.", Ui.AMBER);
             return;
@@ -2137,6 +2141,12 @@ public class MainActivity extends Activity {
         return !dlQueue.isEmpty() || activeDownloads() > 0;
     }
 
+    boolean waitForActiveDownloads() {
+        if (activeDownloads() == 0) return false;
+        setStatus("Tunggu unduhan yang sedang berjalan selesai.", Ui.AMBER);
+        return true;
+    }
+
     int maxParallel() {
         return PAR_VALUES[parSpin.getSelectedItemPosition()];
     }
@@ -2182,7 +2192,17 @@ public class MainActivity extends Activity {
     /** Isi slot unduhan yang kosong dari antrean. */
     void pump() {
         if (mode != Mode.DOWNLOAD && mode != Mode.CAPTURE) return;
-        while (!dlQueue.isEmpty() && activeDownloads() < maxParallel()) beginDownload(dlQueue.poll());
+        int waiting = dlQueue.size();
+        while (waiting-- > 0 && activeDownloads() < maxParallel()) {
+            int i = dlQueue.removeFirst();
+            if (dlMap.containsValue(i) || hlsJobs.containsKey(i)) continue;
+            if (dlMap.values().stream().anyMatch(j -> sameDownload(i, j))
+                    || hlsJobs.keySet().stream().anyMatch(j -> sameDownload(i, j))) {
+                dlQueue.addLast(i);
+            } else {
+                beginDownload(i);
+            }
+        }
         if (mode == Mode.DOWNLOAD && dlQueue.isEmpty() && activeDownloads() == 0) finishDownloads();
     }
 
@@ -2191,15 +2211,88 @@ public class MainActivity extends Activity {
         return dlMap.size() + hlsJobs.size();
     }
 
+    String downloadKey(String url) {
+        int fragment = url.indexOf('#');
+        String source = fragment < 0 ? url : url.substring(0, fragment);
+        return key("downloaded_" + UUID.nameUUIDFromBytes(source.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    boolean sameDownload(int i, int j) {
+        return downloadKey(videos.get(i)[0]).equals(downloadKey(videos.get(j)[0]))
+                || downloadKey(rUrl[i]).equals(downloadKey(rUrl[j]));
+    }
+
+    void rememberCompletedDownload(String sourceKey, String mediaKey) {
+        prefs.edit().putLong(sourceKey, 0).putLong(mediaKey, 0).apply();
+    }
+
+    /** Versi lama hanya mencatat URI lokal. Cocokkan dengan URL asal yang disimpan Android. */
+    void importDownloadManagerHistory(DownloadManager dm) {
+        String migrated = key("downloadHistoryImported");
+        if (prefs.getBoolean(migrated, false)) return;
+        try {
+            JSONArray library = new JSONArray(prefs.getString(key("downloads"), "[]"));
+            Set<String> savedUris = new HashSet<>();
+            for (int i = 0; i < library.length(); i++) {
+                JSONObject item = library.optJSONObject(i);
+                if (item != null) savedUris.add(item.optString("uri"));
+            }
+            SharedPreferences.Editor edit = prefs.edit();
+            if (!savedUris.isEmpty()) {
+                try (Cursor rows = dm.query(new DownloadManager.Query().setFilterByStatus(DownloadManager.STATUS_SUCCESSFUL))) {
+                    if (rows == null) return;
+                    int id = rows.getColumnIndexOrThrow(DownloadManager.COLUMN_ID);
+                    int url = rows.getColumnIndexOrThrow(DownloadManager.COLUMN_URI);
+                    while (rows.moveToNext()) {
+                        Uri local = dm.getUriForDownloadedFile(rows.getLong(id));
+                        String source = rows.getString(url);
+                        if (local != null && source != null && savedUris.contains(local.toString())) {
+                            edit.putLong(downloadKey(source), 0);
+                        }
+                    }
+                }
+            }
+            edit.putBoolean(migrated, true).apply();
+        } catch (Exception ignored) { }
+    }
+
+    void skipDownloaded(int i) {
+        vPct[i] = 100;
+        dlSelected.remove(i);
+        setState(i, ST_DONE, ALREADY_DOWNLOADED);
+        String name = rName[i] == null ? videos.get(i)[1] : rName[i];
+        log("   dilewati (sudah pernah diunduh): " + (name.isEmpty() ? "Video " + (i + 1) : name));
+    }
+
     void beginDownload(int i) {
         dlSelected.remove(i);
+        DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+        importDownloadManagerHistory(dm);
+        String sourceKey = downloadKey(videos.get(i)[0]), mediaKey = downloadKey(rUrl[i]);
+        long sourceRecord = prefs.getLong(sourceKey, -1), mediaRecord = prefs.getLong(mediaKey, -1);
+        if (sourceRecord == 0 || mediaRecord == 0) {
+            rememberCompletedDownload(sourceKey, mediaKey);
+            skipDownloaded(i);
+            return;
+        }
         if (rUrl[i] != null && isHls(rUrl[i])) {
-            beginHls(i);
+            beginHls(i, sourceKey, mediaKey);
             return;
         }
         String name = rName[i];
         try {
-            DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+            long existing = sourceRecord > 0 ? sourceRecord : mediaRecord;
+            if (existing > 0) {
+                try (Cursor row = dm.query(new DownloadManager.Query().setFilterById(existing))) {
+                    if (row == null) throw new IllegalStateException("status unduhan belum bisa diperiksa");
+                    if (row.moveToFirst() && row.getInt(row.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+                            != DownloadManager.STATUS_FAILED) {
+                        dlMap.put(existing, i);
+                        setState(i, ST_QUEUED, name);
+                        return;
+                    }
+                }
+            }
             DownloadManager.Request r = new DownloadManager.Request(Uri.parse(rUrl[i]));
             r.addRequestHeader("User-Agent", web.getSettings().getUserAgentString());
             r.addRequestHeader("Referer", rRef[i]);
@@ -2212,6 +2305,7 @@ public class MainActivity extends Activity {
             r.setDestinationInExternalPublicDir(BASE_DIRS[baseSpin.getSelectedItemPosition()],
                     sub.isEmpty() ? name : sub + "/" + name);
             long id = dm.enqueue(r);
+            prefs.edit().putLong(sourceKey, id).putLong(mediaKey, id).apply();
             dlMap.put(id, i);
             setState(i, ST_QUEUED, name);
             log("   mulai unduh: " + name);
@@ -2225,7 +2319,7 @@ public class MainActivity extends Activity {
      * Unduh stream m3u8 di latar belakang: DownloadManager tidak bisa menangani HLS, jadi
      * potongan-potongannya diunduh dan disatukan oleh HlsDownloader.
      */
-    void beginHls(final int i) {
+    void beginHls(final int i, String sourceKey, String mediaKey) {
         final String url = rUrl[i], ref = rRef[i], name = rName[i];
         final String ua = web.getSettings().getUserAgentString();
         final String baseDir = selectedBaseDir();
@@ -2259,6 +2353,7 @@ public class MainActivity extends Activity {
                         h.post(() -> log("   " + s));
                     }
                 }).run(app, url, baseDir, sub, name);
+                rememberCompletedDownload(sourceKey, mediaKey);
             } catch (Exception e) {
                 err = e.getMessage() == null ? e.toString() : e.getMessage();
             }
@@ -2291,11 +2386,20 @@ public class MainActivity extends Activity {
     void finishDownloads() {
         if (mode != Mode.CAPTURE) mode = Mode.IDLE;
         int done = countState(ST_DONE), failed = countState(ST_FAIL);
-        log("\nTahap 2 selesai: " + done + " berhasil, " + failed + " gagal. File ada di " + destLabel() + ".");
+        int skipped = countSkippedDownloads();
+        String result = (done - skipped) + " terunduh, " + skipped + " dilewati, " + failed + " gagal.";
+        log("\nTahap 2 selesai: " + result);
         updateHistoryResult();
-        setStatus(failed > 0 ? "Selesai: " + done + " berhasil, " + failed + " gagal. Tekan Coba lagi untuk yang gagal."
-                : "Selesai: " + done + " video terunduh ke " + destLabel() + ".", failed > 0 ? Ui.AMBER : Ui.ION);
+        setStatus("Selesai: " + result, failed > 0 ? Ui.AMBER : Ui.ION);
         refreshUi();
+    }
+
+    int countSkippedDownloads() {
+        int skipped = 0;
+        for (int i = 0; i < vState.length; i++) {
+            if (vState[i] == ST_DONE && ALREADY_DOWNLOADED.equals(vNote[i])) skipped++;
+        }
+        return skipped;
     }
 
     void stopDownloads() {
@@ -2373,6 +2477,7 @@ public class MainActivity extends Activity {
                 int stt = cur.getInt(cSt);
                 long so = cur.getLong(cSo), tot = cur.getLong(cTot);
                 if (stt == DownloadManager.STATUS_SUCCESSFUL) {
+                    rememberCompletedDownload(downloadKey(videos.get(i)[0]), downloadKey(rUrl[i]));
                     vPct[i] = 100;
                     try {
                         Uri fu = dm.getUriForDownloadedFile(id);
@@ -3117,6 +3222,7 @@ public class MainActivity extends Activity {
     // ---------------- PINDAI FOLDER (termasuk subfolder) ----------------
 
     void startScan() {
+        if (waitForActiveDownloads()) return;
         String url = urlInput.getText().toString().trim();
         Uri u = Uri.parse(url);
         if (u.getHost() == null || !(url.startsWith("http://") || url.startsWith("https://"))) {
@@ -3404,7 +3510,10 @@ public class MainActivity extends Activity {
     int claimNext() {
         while (nextIdx < vState.length) {
             int i = nextIdx++;
-            if (i < videos.size() && (vState[i] == ST_WAIT || vState[i] == ST_FAIL)) return i;
+            if (i >= videos.size() || (vState[i] != ST_WAIT && vState[i] != ST_FAIL)) continue;
+            if (prefs.getLong(downloadKey(videos.get(i)[0]), -1) != 0) return i;
+            skipDownloaded(i);
+            ok++;
         }
         return -1;
     }
@@ -3426,6 +3535,7 @@ public class MainActivity extends Activity {
         releaseWorkersLater();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         int rd = countState(ST_READY), failedNow = countState(ST_FAIL);
+        updateHistoryResult();
         log("\nTahap 1 selesai: " + rd + " link terkumpul, " + failedNow + " gagal.");
         if (rd > 0 && autoBox.isChecked()) {
             selectAllReady(true);
@@ -3435,7 +3545,9 @@ public class MainActivity extends Activity {
             setStatus("Pengumpulan link selesai. Melanjutkan unduhan yang sedang berjalan ...", Ui.AMBER);
             refreshUi();
         } else {
-            setStatus(rd + " link siap" + (failedNow > 0 ? ", " + failedNow + " gagal" : "")
+            int skipped = countSkippedDownloads();
+            setStatus(rd + " link siap" + (skipped > 0 ? ", " + skipped + " sudah pernah diunduh" : "")
+                    + (failedNow > 0 ? ", " + failedNow + " gagal" : "")
                     + (rd > 0 ? ". Pilih video di bawah lalu tekan Unduh." : "."), failedNow > 0 ? Ui.AMBER : Ui.ION);
             refreshUi();
         }
@@ -4955,10 +5067,11 @@ public class MainActivity extends Activity {
                 // Disengaja (permintaan pemilik): PIN salah TIDAK menampilkan pesan error. Aplikasi tetap
                 // terbuka dengan profil kosong (decoy) yang memakai riwayat/daftar unduhan terpisah
                 // (lihat key() & applyProfile()), sehingga terlihat seperti aplikasi baru dipasang.
+                boolean wasDecoy = decoy;
                 decoy = !PinLock.check(this, pin);
                 AppLock.unlocked = true;
+                applyProfile(wasDecoy != decoy);
                 hideLock();
-                applyProfile();
                 break;
             case PIN_NEW:
                 pinFirst = pin;
@@ -4996,7 +5109,7 @@ public class MainActivity extends Activity {
                 }
                 if (decoy) {                // pemilik PIN: kembali ke data asli
                     decoy = false;
-                    applyProfile();
+                    applyProfile(true);
                 }
                 if (pinStage == PIN_OLD_CHANGE) {
                     showLock(PIN_NEW);
@@ -5042,14 +5155,13 @@ public class MainActivity extends Activity {
     }
 
     /** Tampilkan data profil yang aktif (asli atau kosong). Profil kosong = seperti baru dipasang. */
-    void applyProfile() {
+    void applyProfile(boolean profileChanged) {
         loadingPrefs = true;
         urlInput.setText(prefs.getString(key("url"), ""));
         loadingPrefs = false;
-        if (decoy) {
-            // Disengaja: profil kosong tidak boleh memperlihatkan pekerjaan profil asli. Pindai/kumpul dihentikan,
-            // antrean unduhan dilepas (file yang sedang diunduh sistem tetap selesai di folder tujuan).
-            if (mode != Mode.IDLE) {
+        if (decoy || profileChanged) {
+            // Lepas pekerjaan profil sebelumnya. DownloadManager tetap menyelesaikan file yang sedang diunduh.
+            if (mode != Mode.IDLE || hasActiveDownloads()) {
                 scanSeq++;
                 pageQueue.clear();
                 releaseWorkers();
