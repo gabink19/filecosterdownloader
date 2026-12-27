@@ -17,6 +17,7 @@ android {
     defaultConfig {
         applicationId 'com.example.fcdownloader'
         minSdk 24
+        testInstrumentationRunner "com.example.fcdownloader.BrowserSmokeRunner"
         targetSdk 34
         versionCode 1000 + runNumber
         versionName "3.2 (build ${runNumber})"

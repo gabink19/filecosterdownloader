@@ -12,6 +12,14 @@ final class BrowserNavigation {
     HttpUrl loading() { return loading; }
     boolean useWebViewNetwork() { return loading != null && nativeLoad; }
 
+    // Google DoH hanya untuk dokumen awal yang diminta langsung lewat bilah alamat.
+    // Pindah, navigasi situs, dan pengulangan menggunakan satu jalur jaringan WebView.
+    boolean useDirectDns(HttpUrl target, boolean cookieHeaders, String method) {
+        HttpUrl requested = loading;
+        return cookieHeaders && requested != null && !nativeLoad && visible == null
+                && "GET".equalsIgnoreCase(method) && requested.equals(target);
+    }
+
     void begin(HttpUrl target, boolean retry) {
         if (!BrowserPolicy.allowed(target)) throw new IllegalArgumentException("Tujuan tidak valid");
         // Biarkan WebView mengurus redirect dan cookie dokumen perpindahan dalam satu permintaan.

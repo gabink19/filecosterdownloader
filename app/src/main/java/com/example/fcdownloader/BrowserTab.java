@@ -38,6 +38,8 @@ import androidx.webkit.WebViewRenderProcessClient;
 
 import java.net.UnknownHostException;
 import java.util.Collections;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
 import okhttp3.HttpUrl;
@@ -53,6 +55,7 @@ final class BrowserTab extends LinearLayout {
         }
     };
 
+    private static final Executor COOKIE_WRITER = Executors.newSingleThreadExecutor();
     private static final String FILTER = BrowserPolicy.filterScript();
     private final String profileName;
     private final SharedPreferences state;
@@ -318,7 +321,7 @@ final class BrowserTab extends LinearLayout {
         profile.getServiceWorkerController().setServiceWorkerClient(WORKER_FILTER);
         boolean earlyFilter = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT);
         if (earlyFilter) WebViewCompat.addDocumentStartJavaScript(web, FILTER, Collections.singleton("*"));
-        web.setWebViewClient(new PageClient(network, cookies, supportsCookies, earlyFilter));
+        web.setWebViewClient(new PageClient(network, supportsCookies, earlyFilter));
         web.setWebChromeClient(new Chrome());
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_VIEW_RENDERER_CLIENT_BASIC_USAGE)) {
             WebViewCompat.setWebViewRenderProcessClient(web, new WebViewRenderProcessClient() {
@@ -390,7 +393,8 @@ final class BrowserTab extends LinearLayout {
 
     private void open(HttpUrl url, boolean retry) {
         WebView owner = web;
-        owner.stopLoading();
+        // loadUrl mengganti permintaan lama. stopLoading di sini ikut membatalkan
+        // navigasi saat callback halaman sebelumnya belum selesai.
         beginOpening(url, retry);
         // Tampilkan bilah tujuan dan lepaskan callback navigasi sebelumnya dulu.
         owner.post(() -> {
@@ -459,7 +463,8 @@ final class BrowserTab extends LinearLayout {
             if (pendingSite != null && !retrySite && !stalled) dismissSite();
             hideKeyboard();
             web.onPause();
-            profile.getCookieManager().flush();
+            CookieManager cookies = profile.getCookieManager();
+            COOKIE_WRITER.execute(cookies::flush);
         }
     }
 
@@ -516,13 +521,11 @@ final class BrowserTab extends LinearLayout {
 
     private final class PageClient extends WebViewClient {
         private final OkHttpClient client;
-        private final CookieManager cookies;
         private final boolean cookieHeaders, earlyFilter;
 
-        PageClient(OkHttpClient client, CookieManager cookies, boolean cookieHeaders, boolean earlyFilter) {
+        PageClient(OkHttpClient client, boolean cookieHeaders, boolean earlyFilter) {
             this.earlyFilter = earlyFilter;
             this.client = client;
-            this.cookies = cookies;
             this.cookieHeaders = cookieHeaders;
         }
 
@@ -539,21 +542,20 @@ final class BrowserTab extends LinearLayout {
         @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
             String url = request.getUrl().toString();
             HttpUrl target = BrowserPolicy.parse(url);
-            // WebView melewati shouldOverrideUrlLoading untuk POST.
-            if (request.isForMainFrame()) {
-                if (navigation.decide(target, true, request.getMethod()) != BrowserPolicy.Navigation.ALLOW)
-                    return Net.stayOnPage();
-                if (navigation.useWebViewNetwork()) return null;
-            }
-            if (target == null) {
+            if (!request.isForMainFrame()) {
+                // Tidak ada akses CookieManager, DNS, atau soket dari callback aset.
+                // Biarkan Chromium mengatur cache, pembatalan, iframe, dan stream video.
+                if (target != null) return BrowserPolicy.isAd(target) ? Net.blocked() : null;
                 String scheme = request.getUrl().getScheme();
                 return "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)
-                        ? Net.blocked() : null; // Sumber daya internal (data:, blob:).
+                        ? Net.blocked() : null;
             }
-            if (!request.isForMainFrame() && BrowserPolicy.isAd(target)) return Net.blocked();
-            // WebView lama: serahkan permintaan dengan sesi ke Chromium agar SameSite tetap berlaku.
-            if (client == null || (!cookieHeaders && cookies.getCookie(url) != null)) return null;
-            return Net.fetch(request, client, cookieHeaders);
+            // Jaga juga POST yang tidak melalui shouldOverrideUrlLoading.
+            if (navigation.decide(target, true, request.getMethod()) != BrowserPolicy.Navigation.ALLOW)
+                return Net.stayOnPage();
+            if (client == null || !navigation.useDirectDns(target, cookieHeaders, request.getMethod()))
+                return null;
+            return Net.fetch(request, client, true);
         }
 
         @Override public void onPageStarted(WebView view, String url, Bitmap icon) {

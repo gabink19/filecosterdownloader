@@ -1,0 +1,57 @@
+name: Browser on Android
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'app/src/main/java/com/example/fcdownloader/Browser*.java'
+      - 'app/src/main/resources/fcbrowser/**'
+      - 'app/src/androidTest/**'
+      - 'tests/browser-pages.py'
+      - '.github/workflows/browser-android.yml'
+permissions:
+  contents: read
+jobs:
+  webview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Start Android 35 emulator
+        run: |
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
+          image="system-images;android-35;google_apis;x86_64"
+          "$sdk/sdkmanager" "emulator" "platforms;android-34" "build-tools;34.0.0" "$image" >/dev/null
+          sudo chown "$USER" /dev/kvm
+          echo no | "$sdk/avdmanager" create avd -n browser -k "$image" --device pixel_5
+          "$ANDROID_HOME/emulator/emulator" @browser -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -memory 3072 >"$RUNNER_TEMP/emulator.log" 2>&1 &
+      - name: Build debug APK and isolated test APK
+        run: gradle :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon
+      - name: Check Android WebView and native controls
+        run: |
+          set -eo pipefail
+          timeout 180 adb wait-for-device
+          timeout 180 bash -c 'until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done'
+          adb shell input keyevent 82
+          adb shell dumpsys webviewupdate | head -15
+          adb install -r -g app/build/outputs/apk/debug/app-debug.apk
+          adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          python3 tests/browser-pages.py >"$RUNNER_TEMP/pages.log" 2>&1 &
+          adb reverse tcp:18761 tcp:18761
+          adb reverse tcp:18762 tcp:18762
+          timeout 150 adb shell am instrument -w -r com.example.fcdownloader.test/com.example.fcdownloader.BrowserSmokeRunner | tee "$RUNNER_TEMP/test.log"
+          grep -q PASS_BROWSER_SWITCH "$RUNNER_TEMP/test.log"
+      - name: Emulator test diagnostics
+        if: failure()
+        run: |
+          tail -20 "$RUNNER_TEMP/emulator.log" || true
+          tail -25 "$RUNNER_TEMP/pages.log" || true
+          timeout 8 adb logcat -d -s AndroidRuntime:E chromium:E ActivityManager:E | tail -80 || true
