@@ -271,7 +271,8 @@ final class Net {
             if (cookieHeaders) {
                 WebResourceResponseCompat response = new WebResourceResponseCompat(
                         mime, charset, code, reason, out, body.byteStream());
-                response.setCookies(r.headers("Set-Cookie"));
+                // Jangan memutar ulang cookie dari metadata cache setelah validasi HTTP 304.
+                if (r.networkResponse() != null) response.setCookies(r.networkResponse().headers("Set-Cookie"));
                 return response.toWebResourceResponse();
             }
             return new WebResourceResponse(mime, charset, code, reason, out, body.byteStream());

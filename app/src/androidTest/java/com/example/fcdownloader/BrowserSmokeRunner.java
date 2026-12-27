@@ -10,6 +10,7 @@ import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inspector.WindowInspector;
 import android.webkit.WebView;
 import android.widget.EditText;
 import android.widget.TextView;
@@ -106,7 +107,8 @@ public final class BrowserSmokeRunner extends Instrumentation {
             waitPage("source");
             tapControl("A");
             tapLabel("Tetap");
-            result.putString("stream", "PASS_BROWSER_SWITCH: 3 round trips, t.co cancel/301/HTML/404, touch, tabs, back");
+            checkBookmarks();
+            result.putString("stream", "PASS_BROWSER_SWITCH: 3 round trips, t.co, touch, tabs, back, bookmarks, cache and session");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable e) {
             String failure = stage;
@@ -115,6 +117,85 @@ public final class BrowserSmokeRunner extends Instrumentation {
                     + e.getClass().getSimpleName() + " " + detail);
             finish(Activity.RESULT_CANCELED, result);
         }
+    }
+
+    private void checkBookmarks() throws Exception {
+        String page = "http://127.0.0.1:18762/destination";
+        onUi(() -> {
+            find(app.browser, EditText.class, null).setText(page);
+            return true;
+        });
+        tapLabel("Buka");
+        waitPage("destination");
+        await("bookmark ready", () -> {
+            TextView star = find(app.browser, TextView.class, "☆");
+            return star != null && star.isEnabled();
+        });
+        tapLabel("☆");
+        tapLabel("Bookmark");
+        await("saved title", () -> find(app.browser, TextView.class, "destination") != null);
+        tapLabel("Edit");
+        await("edit dialog", () -> dialogView(EditText.class, null) != null);
+        onUi(() -> {
+            dialogView(EditText.class, null).setText("Video favorit");
+            return true;
+        });
+        tapDialog("Simpan");
+        await("renamed", () -> find(app.browser, TextView.class, "Video favorit") != null);
+        onUi(() -> {
+            BrowserBookmarks list = find(app.browser, BrowserBookmarks.class, null);
+            find(list, EditText.class, null).setText("tidak cocok");
+            return true;
+        });
+        await("empty search", () -> find(app.browser, TextView.class, "Bookmark tidak ditemukan") != null);
+        onUi(() -> {
+            BrowserBookmarks list = find(app.browser, BrowserBookmarks.class, null);
+            find(list, EditText.class, null).setText("FAVORIT");
+            return true;
+        });
+        tapLabel("Video favorit");
+        waitPage("destination");
+        await("saved star", () -> find(app.browser, TextView.class, "★") != null);
+        tapLabel("⋮");
+        tapDialog("Hapus cache");
+        tapDialog("Hapus");
+        await("after cache clear", () -> app.hasWindowFocus()
+                && find(app.browser, TextView.class, "★") != null);
+        WebView before = web();
+        tapLabel("⋮");
+        tapDialog("Hapus sesi");
+        tapDialog("Hapus");
+        await("new session", () -> {
+            WebView now = find(app.browser, WebView.class, null);
+            return now != null && now != before && !now.isShown();
+        });
+        onUi(() -> {
+            app.showPage(MainActivity.PAGE_HOME);
+            app.closeBrowser();
+            app.showPage(MainActivity.PAGE_BROWSER);
+            return true;
+        });
+        tapLabel("Video favorit");
+        waitPage("destination");
+        tapLabel("★");
+        tapDialog("Hapus");
+        tapDialog("Hapus");
+        await("removed", () -> app.hasWindowFocus() && find(app.browser, TextView.class, "☆") != null);
+    }
+
+    private <T extends View> T dialogView(Class<T> type, String label) {
+        for (View root : WindowInspector.getGlobalWindowViews()) {
+            if (root == app.getWindow().getDecorView() || !root.hasWindowFocus()) continue;
+            T item = find(root, type, label);
+            if (item != null) return item;
+        }
+        return null;
+    }
+
+    private void tapDialog(String text) throws Exception {
+        await("dialog " + text, () -> dialogView(TextView.class, text) != null);
+        SystemClock.sleep(300);
+        tap(onUi(() -> dialogView(TextView.class, text)), .5f, .5f);
     }
 
     private <T> T onUi(Supplier<T> read) throws Exception {

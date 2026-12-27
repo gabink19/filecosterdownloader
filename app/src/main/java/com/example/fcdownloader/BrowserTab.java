@@ -1,9 +1,12 @@
 package com.example.fcdownloader;
 
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
+import android.text.InputFilter;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -43,6 +46,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
+import okhttp3.Cache;
 import okhttp3.Call;
 import okhttp3.Callback;
 import okhttp3.HttpUrl;
@@ -59,13 +63,16 @@ final class BrowserTab extends LinearLayout {
         }
     };
 
-    private static final Executor COOKIE_WRITER = Executors.newSingleThreadExecutor();
+    private static final Executor STORAGE_WRITER = Executors.newSingleThreadExecutor();
     private static final String FILTER = BrowserPolicy.filterScript();
     private final String profileName;
     private final SharedPreferences state;
     private final Consumer<String> sendLink;
     private final EditText address;
-    private final TextView previous, next, transfer, message;
+    private final TextView previous, next, transfer, message, star, reloadButton, library;
+    private final BrowserBookmarks bookmarks;
+    private final Cache documents;
+    private AlertDialog dialog;
     private final ProgressBar progress;
     private final LinearLayout siteBar;
     private final TextView siteLabel, siteStatus, stayButton, moveButton;
@@ -88,6 +95,7 @@ final class BrowserTab extends LinearLayout {
         profileName = name;
         state = context.getSharedPreferences("browser_state", Context.MODE_PRIVATE);
         this.sendLink = sendLink;
+        documents = BrowserCache.store(context.getCacheDir(), profileName);
         setOrientation(VERTICAL);
         setBackgroundColor(Ui.ABYSS);
         int pad = Ui.dp(context, 8);
@@ -97,6 +105,8 @@ final class BrowserTab extends LinearLayout {
         address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         address.setImeOptions(EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         address.setSelectAllOnFocus(true);
+        address.setTextDirection(TEXT_DIRECTION_LTR);
+        address.setHintTextColor(Ui.MUTED);
         address.setOnEditorActionListener((v, action, event) -> {
             if (action != EditorInfo.IME_ACTION_GO && (event == null
                     || event.getKeyCode() != KeyEvent.KEYCODE_ENTER || event.getAction() != KeyEvent.ACTION_UP)) {
@@ -106,12 +116,12 @@ final class BrowserTab extends LinearLayout {
             return true;
         });
         bar.addView(address, Ui.weight(1));
+        star = tool(bar, "☆", "Simpan bookmark", 1, this::bookmarkPage);
+        star.setTextSize(26);
         TextView go = Ui.primary(context, "Buka");
         go.setMinHeight(0);
         go.setOnClickListener(v -> navigate());
-        LayoutParams goSize = Ui.lp(Ui.dp(context, 62), Ui.dp(context, 46));
-        goSize.leftMargin = pad;
-        bar.addView(go, goSize);
+        bar.addView(go, Ui.lp(Ui.dp(context, 62), Ui.dp(context, 48)));
         addView(bar);
 
         progress = new ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal);
@@ -122,6 +132,9 @@ final class BrowserTab extends LinearLayout {
         message.setGravity(Gravity.CENTER);
         message.setPadding(pad * 2, pad, pad * 2, pad);
         addView(message, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1));
+
+        bookmarks = new BrowserBookmarks(context, state, name, this::open, this::editBookmark, this::closeBookmarks);
+        addView(bookmarks, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1));
 
         // Bilah native di luar WebView. Skrip halaman tidak bisa menekan tombol Pindah.
         siteBar = Ui.row(context);
@@ -147,18 +160,21 @@ final class BrowserTab extends LinearLayout {
         addView(siteBar);
 
         LinearLayout tools = Ui.row(context);
-        tools.setPadding(pad, 0, pad, 0);
+        tools.setBackgroundColor(Ui.PANEL);
         previous = tool(tools, "←", "Kembali", 1, this::back);
         next = tool(tools, "→", "Maju", 1, () -> history(1));
-        TextView reload = tool(tools, "↻", "Muat ulang. Tekan lama untuk memulihkan Browser", 1, this::reload);
-        reload.setOnLongClickListener(v -> {
+        reloadButton = tool(tools, "↻", "Muat ulang. Tekan lama untuk memulihkan Browser", 1, this::reload);
+        reloadButton.setOnLongClickListener(v -> {
             if (web == null) return false;
             recoverBrowser();
             return true;
         });
-        tool(tools, "Bersihkan", "Singkirkan iklan melayang di halaman ini", 2, this::cleanPage);
+        library = tool(tools, "Bookmark", "Daftar bookmark", 2, this::toggleBookmarks);
         transfer = tool(tools, "Ke Unduh", "Kirim alamat ke Unduh", 2, this::transferLink);
-        tool(tools, "Hapus sesi", "Hapus sesi browser", 2, this::confirmClear);
+        transfer.setBackground(new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x334FE3D4),
+                Ui.box(context, Ui.ION_DEEP, 10, 0), null));
+        tool(tools, "⋮", "Menu browser", 1, this::menu);
         addView(tools);
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             bar.setVisibility(GONE);
@@ -173,6 +189,9 @@ final class BrowserTab extends LinearLayout {
     private TextView tool(LinearLayout row, String label, String description, int weight, Runnable action) {
         TextView item = Ui.text(getContext(), label, weight == 1 ? 22 : 13, Ui.ION, Ui.MEDIUM);
         item.setGravity(Gravity.CENTER);
+        item.setBackground(new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x334FE3D4), null,
+                Ui.box(getContext(), Ui.TEXT, 10, 0)));
         if (weight > 1 && android.os.Build.VERSION.SDK_INT >= 26) {
             item.setMaxLines(1);
             item.setAutoSizeTextTypeUniformWithConfiguration(9, 13, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
@@ -180,7 +199,8 @@ final class BrowserTab extends LinearLayout {
         item.setContentDescription(description);
         item.setFocusable(true);
         item.setOnClickListener(v -> { if (web != null) action.run(); });
-        row.addView(item, new LayoutParams(0, Ui.dp(getContext(), 48), weight));
+        int size = Ui.dp(getContext(), 48);
+        row.addView(item, weight == 1 ? Ui.lp(size, size) : new LayoutParams(0, size, weight));
         return item;
     }
 
@@ -203,7 +223,7 @@ final class BrowserTab extends LinearLayout {
     }
 
     private void offerSite(HttpUrl target, boolean gesture) {
-        if (!active || stalled) return;
+        if (!active || stalled || web.getVisibility() != VISIBLE) return;
         if (pendingSite != null) {
             // Ketukan baru boleh mengganti tawaran lama. Skrip tidak boleh menggantinya.
             if (!gesture) return;
@@ -302,12 +322,12 @@ final class BrowserTab extends LinearLayout {
         HttpUrl previousUrl = navigation.visible();
         if (!restore) return;
         if (previousUrl == null) {
-            web.setVisibility(GONE);
-            message.setVisibility(VISIBLE);
+            showBookmarks();
             return;
         }
         // Jika WebView sudah menampilkan halaman galat, pulihkan halaman terakhir.
         if (!previousUrl.equals(BrowserPolicy.parse(web.getUrl()))) open(previousUrl, true);
+        else updateControls();
     }
 
     private void cancelOpening() {
@@ -386,6 +406,8 @@ final class BrowserTab extends LinearLayout {
         }
         shortLinks = network != null && Net.enabled ? network : new OkHttpClient.Builder()
                 .followRedirects(false).followSslRedirects(false).build();
+        // Pemeriksaan t.co selalu memakai klien tanpa cache dokumen.
+        if (network != null) network = BrowserCache.attach(network, documents);
         profile.getServiceWorkerController().setServiceWorkerClient(WORKER_FILTER);
         boolean earlyFilter = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT);
         if (earlyFilter) WebViewCompat.addDocumentStartJavaScript(web, FILTER, Collections.singleton("*"));
@@ -418,18 +440,13 @@ final class BrowserTab extends LinearLayout {
             pendingDownload = url;
             transfer.setText("Kirim link");
             transfer.setContentDescription("Kirim link file ke Unduh");
-            transfer.setEnabled(true);
-            transfer.setAlpha(1f);
+            updateControls();
         });
         web.setVisibility(GONE);
         addView(web, indexOfChild(message) + 1, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1));
-        message.setVisibility(VISIBLE);
-        message.setText("Browser terisolasi\n\nLogin dan halaman terakhir disimpan di aplikasi.\n"
-                + "Pencarian memakai Google. Hanya alamat yang dikirim ke Unduh.\n\n"
-                + "Filter iklan dan pop-up aktif"
-                + (network == null ? "" : "\nDNS Google 8.8.8.8 untuk permintaan yang didukung"));
-        updateControls();
+        message.setVisibility(GONE);
         if (BrowserPolicy.allowed(initial)) open(initial);
+        else showBookmarks();
         if (!active) web.onPause();
     }
 
@@ -450,7 +467,7 @@ final class BrowserTab extends LinearLayout {
     private void beginOpening(HttpUrl url, boolean retry) {
         navigation.begin(url, retry);
         hideKeyboard();
-        message.setVisibility(GONE);
+        bookmarks.setVisibility(GONE);
         web.setVisibility(VISIBLE);
         web.requestFocus();
         address.setText(url.toString());
@@ -458,6 +475,7 @@ final class BrowserTab extends LinearLayout {
         progress.setProgress(0);
         progress.setVisibility(VISIBLE);
         showLoading();
+        updateControls();
     }
 
     private void open(HttpUrl url, boolean retry) {
@@ -482,6 +500,10 @@ final class BrowserTab extends LinearLayout {
     private void hideKeyboard() {
         address.clearFocus();
         if (web != null && web.isShown()) web.requestFocus();
+        else {
+            setFocusableInTouchMode(true);
+            requestFocus();
+        }
         InputMethodManager keyboard = getContext().getSystemService(InputMethodManager.class);
         if (keyboard != null) keyboard.hideSoftInputFromWindow(getWindowToken(), 0);
     }
@@ -499,17 +521,170 @@ final class BrowserTab extends LinearLayout {
     }
 
     private void transferLink() {
-        String url = pendingDownload != null ? pendingDownload : web.getUrl();
-        if (BrowserPolicy.allowed(BrowserPolicy.parse(url))) sendLink.accept(url);
+        HttpUrl url = pendingDownload != null ? BrowserPolicy.parse(pendingDownload) : currentPage();
+        if (BrowserPolicy.allowed(url)) sendLink.accept(url.toString());
+    }
+
+    private HttpUrl currentPage() {
+        HttpUrl visible = navigation.visible();
+        return web != null && navigation.loading() == null && visible != null
+                && visible.equals(BrowserPolicy.parse(web.getUrl())) ? visible : null;
     }
 
     private void updateControls() {
-        previous.setEnabled(web.canGoBack());
-        next.setEnabled(web.canGoForward());
-        transfer.setEnabled(pendingDownload != null || BrowserPolicy.allowed(BrowserPolicy.parse(web.getUrl())));
-        for (TextView item : new TextView[]{previous, next, transfer}) {
+        boolean listing = bookmarks.getVisibility() == VISIBLE;
+        HttpUrl current = currentPage();
+        boolean saved = bookmarks.title(current) != null;
+        star.setText(saved ? "★" : "☆");
+        star.setTextColor(saved ? Ui.AMBER : Ui.ION);
+        star.setContentDescription(saved ? "Edit bookmark halaman ini" : "Simpan bookmark");
+        star.setEnabled(!listing && current != null);
+        library.setTextColor(listing ? Ui.AMBER : Ui.ION);
+        previous.setEnabled(listing ? navigation.visible() != null : web.canGoBack());
+        next.setEnabled(!listing && web.canGoForward());
+        reloadButton.setEnabled(!listing && (navigation.visible() != null || navigation.loading() != null || retrySite));
+        transfer.setEnabled(pendingDownload != null || (!listing && current != null));
+        for (TextView item : new TextView[]{previous, next, transfer, star, reloadButton}) {
             item.setAlpha(item.isEnabled() ? 1f : 0.35f);
         }
+    }
+
+    private void showBookmarks() {
+        hideKeyboard();
+        web.setVisibility(GONE);
+        progress.setVisibility(INVISIBLE);
+        bookmarks.showList(navigation.visible() != null);
+        address.setText("");
+        updateControls();
+    }
+
+    private void toggleBookmarks() {
+        if (bookmarks.getVisibility() == VISIBLE) {
+            dismissSite();
+            closeBookmarks();
+            return;
+        }
+        if (navigation.loading() != null) {
+            cancelOpening();
+            web.stopLoading();
+        }
+        dismissSite();
+        showBookmarks();
+    }
+
+    private void closeBookmarks() {
+        if (navigation.visible() == null) return;
+        bookmarks.setVisibility(GONE);
+        web.setVisibility(VISIBLE);
+        hideKeyboard();
+        if (currentPage() == null) open(navigation.visible(), true);
+        else {
+            address.setText(navigation.visible().toString());
+            updateControls();
+        }
+    }
+
+    private void bookmarkPage() {
+        HttpUrl url = currentPage();
+        if (url == null) return;
+        hideKeyboard();
+        if (bookmarks.title(url) != null) {
+            editBookmark(url);
+            return;
+        }
+        bookmarks.save(url, web.getTitle());
+        updateControls();
+        Toast.makeText(getContext(), "Bookmark disimpan", Toast.LENGTH_SHORT).show();
+    }
+
+    private void editBookmark(HttpUrl url) {
+        hideKeyboard();
+        Context c = getContext();
+        LinearLayout form = Ui.col(c);
+        int pad = Ui.dp(c, 20);
+        form.setPadding(pad, pad, pad, 0);
+        EditText name = Ui.input(c, "Nama bookmark");
+        name.setFilters(new InputFilter[]{new InputFilter.LengthFilter(120)});
+        name.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING | EditorInfo.IME_ACTION_DONE);
+        name.setText(bookmarks.title(url));
+        name.setSelectAllOnFocus(true);
+        form.addView(name);
+        TextView link = Ui.hint(c, BrowserNavigation.preview(url));
+        link.setMaxLines(2);
+        link.setTextDirection(TEXT_DIRECTION_LTR);
+        form.addView(link, Ui.fill(c, 8));
+        dialog = new AlertDialog.Builder(c).setTitle("Edit bookmark").setView(form)
+                .setPositiveButton("Simpan", (d, which) -> {
+                    bookmarks.save(url, name.getText().toString());
+                    updateControls();
+                })
+                .setNeutralButton("Hapus", (d, which) -> confirmRemove(url))
+                .setNegativeButton("Batal", null).show();
+    }
+
+    private void confirmRemove(HttpUrl url) {
+        dialog = new AlertDialog.Builder(getContext()).setTitle("Hapus bookmark?")
+                .setMessage(bookmarks.title(url))
+                .setNegativeButton("Batal", null)
+                .setPositiveButton("Hapus", (d, which) -> {
+                    bookmarks.remove(url);
+                    updateControls();
+                }).show();
+    }
+
+    private void menu() {
+        hideKeyboard();
+        HttpUrl page = web.getVisibility() == VISIBLE ? currentPage() : null;
+        java.util.LinkedHashMap<String, Runnable> actions = new java.util.LinkedHashMap<>();
+        if (page != null) {
+            actions.put("Salin alamat", () -> copyAddress(page));
+            actions.put("Bersihkan iklan melayang", this::cleanPage);
+        }
+        actions.put("Hapus cache", this::confirmCache);
+        actions.put("Hapus sesi", this::confirmClear);
+        String[] items = actions.keySet().toArray(new String[0]);
+        dialog = new AlertDialog.Builder(getContext()).setTitle("Browser")
+                .setItems(items, (d, index) -> {
+                    if (!active || web == null) return;
+                    actions.get(items[index]).run();
+                }).show();
+    }
+
+    private void copyAddress(HttpUrl url) {
+        ClipboardManager clipboard = getContext().getSystemService(ClipboardManager.class);
+        ClipData clip = ClipData.newPlainText("Alamat", url.toString());
+        if (android.os.Build.VERSION.SDK_INT >= 33 && (url.query() != null || url.fragment() != null)) {
+            android.os.PersistableBundle extras = new android.os.PersistableBundle();
+            extras.putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true);
+            clip.getDescription().setExtras(extras);
+        }
+        clipboard.setPrimaryClip(clip);
+        if (android.os.Build.VERSION.SDK_INT < 33)
+            Toast.makeText(getContext(), "Alamat disalin", Toast.LENGTH_SHORT).show();
+    }
+
+    private void confirmCache() {
+        dialog = new AlertDialog.Builder(getContext()).setTitle("Hapus cache?")
+                .setMessage("Browser menyimpan halaman dan aset sesuai izin situs agar lebih cepat dibuka lagi. "
+                        + "Menghapus cache tidak menghapus login, bookmark, atau unduhan.")
+                .setNegativeButton("Batal", null)
+                .setPositiveButton("Hapus", (d, which) -> clearCache(true)).show();
+    }
+
+    private void clearCache(boolean notify) {
+        web.clearCache(true);
+        STORAGE_WRITER.execute(() -> {
+            try {
+                documents.evictAll();
+                if (notify) post(() -> showCacheResult("Cache dihapus"));
+            } catch (IOException e) {
+                post(() -> showCacheResult("Sebagian cache gagal dihapus"));
+            }
+        });
+    }
+
+    private void showCacheResult(String text) {
+        if (active && !destroyed) Toast.makeText(getContext(), text, Toast.LENGTH_SHORT).show();
     }
 
     private boolean history(int step) {
@@ -526,6 +701,10 @@ final class BrowserTab extends LinearLayout {
     }
 
     boolean back() {
+        if (pendingSite == null && web != null && bookmarks.getVisibility() == VISIBLE && navigation.visible() != null) {
+            closeBookmarks();
+            return true;
+        }
         if (pendingSite == null && navigation.loading() == null) return history(-1);
         stayHere();
         return true;
@@ -534,6 +713,7 @@ final class BrowserTab extends LinearLayout {
     void setActive(boolean active) {
         if (this.active == active) return;
         this.active = active;
+        if (!active) dismissDialog();
         if (web == null) return;
         if (active) web.onResume();
         else {
@@ -541,15 +721,20 @@ final class BrowserTab extends LinearLayout {
             hideKeyboard();
             web.onPause();
             CookieManager cookies = profile.getCookieManager();
-            COOKIE_WRITER.execute(cookies::flush);
+            STORAGE_WRITER.execute(cookies::flush);
         }
     }
 
+    private void dismissDialog() {
+        if (dialog != null) dialog.dismiss();
+        dialog = null;
+    }
+
     private void confirmClear() {
-        new AlertDialog.Builder(getContext())
+        dialog = new AlertDialog.Builder(getContext())
                 .setTitle("Hapus sesi Browser?")
-                .setMessage("Login, data situs dan halaman terakhir profil ini akan dihapus. "
-                        + "Daftar unduhan tetap tersimpan.")
+                .setMessage("Login, cache, data situs, dan halaman terakhir profil ini akan dihapus. "
+                        + "Bookmark dan unduhan tetap tersimpan.")
                 .setNegativeButton("Batal", null)
                 .setPositiveButton("Hapus", (dialog, which) -> clearSession())
                 .show();
@@ -563,10 +748,11 @@ final class BrowserTab extends LinearLayout {
         transfer.setContentDescription("Kirim alamat ke Unduh");
         address.setText("");
         progress.setVisibility(INVISIBLE);
+        bookmarks.setVisibility(GONE);
         message.setText("Menghapus sesi…");
         message.setVisibility(VISIBLE);
         boolean fullClear = WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA);
-        if (!fullClear) web.clearCache(true);
+        clearCache(false);
         releaseWeb();
         if (fullClear) WebStorageCompat.deleteBrowsingData(profile.getWebStorage(), this::openProfile);
         else {
@@ -593,6 +779,7 @@ final class BrowserTab extends LinearLayout {
 
     void destroy() {
         destroyed = true;
+        dismissDialog();
         releaseWeb();
     }
 
@@ -631,7 +818,7 @@ final class BrowserTab extends LinearLayout {
             // Jaga juga POST yang tidak melalui shouldOverrideUrlLoading.
             if (navigation.decide(target, true, request.getMethod()) != BrowserPolicy.Navigation.ALLOW)
                 return Net.stayOnPage();
-            if (client == null || !navigation.useDirectDns(target, cookieHeaders, request.getMethod()))
+            if (!Net.enabled || client == null || !navigation.useDirectDns(target, cookieHeaders, request.getMethod()))
                 return null;
             return Net.fetch(request, client, true);
         }
@@ -649,7 +836,7 @@ final class BrowserTab extends LinearLayout {
             pendingDownload = null;
             transfer.setText("Ke Unduh");
             transfer.setContentDescription("Kirim alamat ke Unduh");
-            if (!address.hasFocus()) address.setText(url);
+            if (!address.hasFocus() && web.getVisibility() == VISIBLE) address.setText(url);
             updateControls();
         }
 
@@ -678,7 +865,8 @@ final class BrowserTab extends LinearLayout {
                     });
                 });
             }
-            if (!address.hasFocus() && !url.contentEquals(address.getText())) address.setText(url);
+            if (web.getVisibility() == VISIBLE && !address.hasFocus() && !url.contentEquals(address.getText()))
+                address.setText(url);
             state.edit().putString(profileName, url).apply();
             updateControls();
         }
@@ -707,7 +895,7 @@ final class BrowserTab extends LinearLayout {
 
     private final class Chrome extends WebChromeClient {
         @Override public void onProgressChanged(WebView view, int value) {
-            if (view != web) return;
+            if (view != web || web.getVisibility() != VISIBLE) return;
             progress.setProgress(value);
             progress.setVisibility(value < 100 ? VISIBLE : INVISIBLE);
         }
