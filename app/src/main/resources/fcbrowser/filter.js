@@ -17,7 +17,7 @@
     'iframe[src*="/embed/"],iframe[src*="captcha"],iframe[src*="challenges.cloudflare.com"]';
   const hidden = new WeakSet();
   const closeAd = /^(?:(?:close|skip)\s+(?:ad|ads|advertisement)|(?:tutup|lewati)\s+iklan)\b/i;
-  const candidates = 'div,aside,section,dialog,ins,iframe,a,img,span,footer,object,embed,amp-ad';
+  const candidates = 'div,aside,section,dialog,ins,iframe,a,img,span,footer,object,embed,amp-ad,button,video';
   const fixed = el => /^(fixed|sticky)$/.test(getComputedStyle(el).position);
   const protectedContent = el => el.matches(keep) || !!el.querySelector(keep);
   const tagged = el => el.matches(markers) || el.localName === 'amp-ad' ||
@@ -88,9 +88,113 @@
     return count;
   }
 
+  // Periksa tumpukan elemen di titik kontrol, bukan hanya ukuran layar dan z-index.
+  // Jangan meneruskan klik buatan. WebView harus mengirim sentuhan asli ke kontrol.
+  const playerButtons = '[role=button],[role=link],.vjs-big-play-button,.jw-icon-playback,' +
+    '.jw-display-icon-container,.plyr__control,[data-plyr=play],.play-button,.play-btn,' +
+    '.ytp-large-play-button,[aria-label="play" i],[aria-label="putar" i]';
+  const controls = 'video,iframe,button,a[href],' + playerButtons;
+  const guarded = 'dialog,[role=dialog],[aria-modal=true],form,[contenteditable=true],' +
+    '[inert],[aria-disabled=true],.modal-backdrop,.vjs-control-bar,.jw-controlbar,.plyr__controls,' +
+    'iframe[src*="captcha"],iframe[src*="challenges.cloudflare.com"]';
+  const masks = 'div,span,a,aside,section,ins,iframe';
+  function clearBackground(css) {
+    if (css.backgroundImage !== 'none') return false;
+    const color = css.backgroundColor;
+    if (color === 'rgba(0, 0, 0, 0)') return true;
+    const alpha = /^rgba\(.*,[ ]*([\d.]+)\)$/.exec(color);
+    return !!alpha && Number(alpha[1]) <= .05;
+  }
+
+  function invisibleLayer(el, css) {
+    if (!el.matches(masks) || !/^(absolute|fixed|sticky)$/.test(css.position) ||
+        el.matches('[aria-label],[data-plyr],' + playerButtons) || el.closest(guarded)) return false;
+    if (el.matches('iframe')) return Number(css.opacity) <= .05 && !el.matches(keep);
+    if (el.childElementCount > 5 || protectedContent(el) ||
+        el.querySelector('button,[role=button],[role=link],iframe,svg')) return false;
+    if (Number(css.opacity) <= .05) return true;
+    if (el.textContent.trim() || el.querySelector('img,picture,object,embed') ||
+        !clearBackground(css)) return false;
+    // Ikon Play dapat digambar melalui CSS.
+    for (const pseudo of ['::before','::after']) {
+      if (getComputedStyle(el, pseudo).content !== 'none') return false;
+    }
+    return true;
+  }
+
+  function uncover(x, y) {
+    const layers = new Set();
+    for (const el of document.elementsFromPoint(x, y)) {
+      if (el === document.body || el === document.documentElement || el.closest(guarded)) break;
+      const css = getComputedStyle(el);
+      if (invisibleLayer(el, css)) {
+        layers.add(el);
+        continue;
+      }
+      // Opacity tidak diwariskan. Tautan di dalam pembungkus transparan bisa terlihat
+      // normal menurut computed style walaupun tidak terlihat di layar.
+      const control = el.closest(controls);
+      if (control && control.matches('a[href]')) {
+        let ancestor = control.parentElement;
+        for (let i = 0; ancestor && i < 3; i++, ancestor = ancestor.parentElement) {
+          const style = getComputedStyle(ancestor);
+          if (Number(style.opacity) <= .05 && invisibleLayer(ancestor, style)) {
+            layers.add(ancestor);
+            break;
+          }
+        }
+        if (Array.from(layers).some(layer => layer.contains(control))) continue;
+      }
+      if (control && !control.matches(':disabled') && Number(getComputedStyle(control).opacity) > .05) {
+        // Jangan sembunyikan induk kontrol atau bagian dari tautan yang sama.
+        let count = 0;
+        for (const layer of layers) {
+          if (!layer.contains(control) && !control.contains(layer)) count += hide(layer);
+        }
+        return count;
+      }
+      // Hanya lewati anak kosong di dalam lapisan transparan.
+      if (!el.matches('span,div,ins') || el.textContent.trim() || !clearBackground(css) ||
+          el.matches('[tabindex]')) break;
+    }
+    return 0;
+  }
+
+  function probe(el) {
+    if (hidden.has(el) || !el.matches(masks + ',' + controls)) return 0;
+    const css = getComputedStyle(el);
+    if (css.display === 'none' || css.pointerEvents === 'none') return 0;
+    const control = el.matches(controls);
+    if (!control && !/^(absolute|fixed|sticky)$/.test(css.position)) return 0;
+    const r = el.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    if (r.width < 4 || r.height < 4 || x < 0 || x >= innerWidth || y < 0 || y >= innerHeight) return 0;
+    if (control && document.elementFromPoint(x, y) === el && !invisibleLayer(el, css)) return 0;
+    return uncover(x, y);
+  }
+
+  // Periksa lagi saat kontrol yang tadinya di luar layar mulai terlihat.
+  const inView = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (entry.isIntersecting && entry.target.isConnected) probe(entry.target);
+    }
+  }, {threshold:[0, .5, 1]});
+
+  // Lapisan bisa berpindah di antara dua frame. Blokir ketukan yang terlanjur
+  // mengenai lapisan, tanpa mengirim klik ke tautan lain secara otomatis.
+  window.addEventListener('pointerdown', event => {
+    if (!event.isTrusted || !event.isPrimary || !event.target.matches?.(masks)) return;
+    if (uncover(event.clientX, event.clientY)) {
+      pressed = null;
+      event.stopImmediatePropagation();
+      event.preventDefault();
+    }
+  }, {capture:true, passive:false});
+
   function check(el, manual) {
     if (hidden.has(el)) return hide(el);
     if (tagged(el) && !protectedContent(el)) return dismiss(el);
+    if (el.matches('video,button,' + playerButtons) || el.closest(guarded)) return 0;
     if (!manual && el.parentElement !== document.body && !el.style.position &&
         !el.matches('iframe,a[href],dialog,[role=dialog]')) return 0;
     const css = getComputedStyle(el);
@@ -136,7 +240,9 @@
     added.clear();
     changed.clear();
     for (const el of items) {
-      if (el.isConnected && el.matches(candidates)) check(el, false);
+      if (!el.isConnected || !el.matches(candidates)) continue;
+      if (el.matches(controls)) inView.observe(el);
+      if (!probe(el)) check(el, false);
     }
   }
   new MutationObserver(records => {
@@ -149,7 +255,7 @@
     }
     if (!frame && (added.size || changed.size)) frame = requestAnimationFrame(drain);
   }).observe(document, {subtree:true, childList:true, attributes:true,
-    attributeFilter:['id','class','style','src','href','data-ad-slot','data-ad-client','data-ad-unit','data-google-query-id','aria-label','title']});
+    attributeFilter:['id','class','role','style','src','href','data-ad-slot','data-ad-client','data-ad-unit','data-google-query-id','aria-label','title']});
   function scan() {
     if (document.body) added.add(document.body);
     if (!frame) frame = requestAnimationFrame(drain);
@@ -159,7 +265,7 @@
   window.__fcClean = () => {
     let count = 0;
     for (const el of document.querySelectorAll(candidates)) {
-      if (el.getClientRects().length) count += check(el, true);
+      if (el.getClientRects().length) count += probe(el) + check(el, true);
     }
     if (count) releaseScroll();
     return count;

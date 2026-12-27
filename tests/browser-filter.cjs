@@ -6,7 +6,7 @@ const path = require('node:path');
 async function test() {
   const browser = await chromium.launch({executablePath: process.env.CHROME_BIN});
   try {
-    const page = await browser.newPage({viewport: {width: 360, height: 720}});
+    const page = await browser.newPage({hasTouch:true, viewport: {width: 360, height: 720}});
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.addInitScript({path: path.resolve(__dirname, '../app/src/main/resources/fcbrowser/filter.js')});
@@ -84,10 +84,97 @@ async function test() {
     await tab.waitForLoadState();
     assert.equal(tab.url(), 'https://video.example.org/watch');
     assert.equal(page.context().pages().length, 2);
+    await tab.close();
+    await testTouch(page);
     assert.deepEqual(errors, []);
     console.log('PASS: overlays, scroll, dynamic ads, click traps, login, player, iframe, links, popups, manual cleanup');
   } finally {
     await browser.close();
   }
+}
+// Gunakan koordinat sentuh asli. Locator.click bisa menunggu lapisan hilang dan menutupi bug.
+async function testTouch(page) {
+  await page.route('**/touch', route => route.fulfill({contentType:'text/html', body:`<!doctype html>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <style>
+      .row {position:relative;width:320px;height:76px;margin:6px}
+      button, a {display:block;width:100%;height:100%}
+      .shield {position:absolute;inset:0;z-index:2}
+      .tiny {position:absolute;left:134px;top:12px;width:52px;height:52px}
+      iframe {border:0;width:100%;height:100%}
+    </style>
+    <div class="row jwplayer">
+      <button id="play">Play</button>
+      <div class="shield" id="mask"><span class="tiny"></span></div>
+    </div>
+    <div class="row">
+      <a id="link" href="#read">Buka tautan</a>
+      <a id="steal" class="shield" href="#ad" style="opacity:.01">Sponsored</a>
+      <div class="tiny" id="small" style="background:rgba(255,255,255,.01)"></div>
+    </div>
+    <div class="row"><iframe id="embed" allowfullscreen src="/inside"></iframe>
+      <div class="shield" id="overEmbed"></div></div>
+    <div class="row"><video controls width="320" height="76"></video>
+      <div id="nativeMask" class="shield"></div></div>
+    <div class="row"><button id="safe">Safe</button>
+      <div class="shield" id="modal" role="dialog" aria-modal="true"></div></div>
+    <div class="row"><video width="320" height="76"></video>
+      <div class="shield" role="button" id="custom" aria-label="Play"></div></div>
+    <div style="height:950px"></div>
+    <div class="row"><a id="below" href="#below">Lanjut</a>
+      <div class="shield" style="opacity:0"><a href="#wrong">Promo</a></div></div>
+    <div class="row"><button id="second">Putar lagi</button>
+      <iframe class="shield" style="opacity:0" src="about:blank"></iframe></div>
+    <script>
+      window.taps = [];
+      document.addEventListener('click', e => taps.push([e.target.id,e.isTrusted]));
+      window.addEventListener('message', e => { if (e.data === 'played') taps.push(['frame',true]); });
+    </script>`}));
+  await page.route('**/inside', route => route.fulfill({contentType:'text/html', body:`<!doctype html>
+    <style>body {margin:0} button,span {position:absolute;inset:0;width:100%;height:100%}</style>
+    <button onclick="if(event.isTrusted)parent.postMessage('played','*')">Play</button>
+    <span id="innerMask"></span>`}));
+  await page.goto('https://video.example.org/touch');
+  const settle = () => page.evaluate(() => new Promise(resolve =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  const tap = async selector => {
+    const r = await page.locator(selector).boundingBox();
+    assert.ok(r, selector + ' must remain visible');
+    await page.touchscreen.tap(r.x + r.width / 2, r.y + r.height / 2);
+  };
+  await settle();
+  await tap('#play');
+  await settle();
+  assert.deepEqual(await page.evaluate(() => window.taps), [['play',true]]);
+  await tap('#link');
+  await settle();
+  assert.deepEqual(await page.evaluate(() => window.taps.at(-1)), ['link', true]);
+  assert.equal(new URL(page.url()).hash, '#read');
+  await tap('#embed');
+  await page.waitForFunction(() => taps.some(t => t[0] === 'frame'), null, {timeout:3000});
+  await page.locator('#play').evaluate(button => {
+    const el = document.createElement('div');
+    el.className = 'tiny';
+    button.parentElement.appendChild(el);
+  });
+  await settle();
+  await tap('#play');
+  await tap('#modal');
+  await tap('#custom');
+  await settle();
+  assert.deepEqual(await page.evaluate(() => window.taps), [
+    ['play',true], ['link',true], ['frame',true], ['play',true], ['modal',true], ['custom',true]
+  ]);
+  assert.equal(await page.evaluate(() => {
+    const r = document.querySelector('video').getBoundingClientRect();
+    return document.elementFromPoint(r.x + 100, r.y + 30).localName;
+  }), 'video');
+  await page.locator('#second').scrollIntoViewIfNeeded();
+  await settle();
+  await tap('#second');
+  await tap('#below');
+  await settle();
+  assert.deepEqual(await page.evaluate(() => taps.slice(-2)), [['second',true], ['below',true]]);
+  console.log('PASS: trusted touchscreen taps, player, link, nested iframe, stacked and late masks, dialog, custom play');
 }
 test().catch(e => { console.error(e); process.exitCode = 1; });
