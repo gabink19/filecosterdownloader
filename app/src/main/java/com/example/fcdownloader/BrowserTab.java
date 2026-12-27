@@ -384,6 +384,7 @@ final class BrowserTab extends LinearLayout {
         hideKeyboard();
         message.setVisibility(GONE);
         web.setVisibility(VISIBLE);
+        web.requestFocus();
         address.setText(url.toString());
         address.setSelection(0);
         progress.setProgress(0);
@@ -403,8 +404,8 @@ final class BrowserTab extends LinearLayout {
     }
 
     private void hideKeyboard() {
-        setFocusableInTouchMode(true);
-        requestFocus();
+        address.clearFocus();
+        if (web != null && web.isShown()) web.requestFocus();
         InputMethodManager keyboard = getContext().getSystemService(InputMethodManager.class);
         if (keyboard != null) keyboard.hideSoftInputFromWindow(getWindowToken(), 0);
     }
@@ -575,17 +576,32 @@ final class BrowserTab extends LinearLayout {
             updateControls();
         }
 
+        private long visualRequest;
+
         private void recordPage(WebView view, String url) {
             if (view != web || retrySite) return;
             HttpUrl target = BrowserPolicy.parse(url);
             if (target == null || !target.equals(BrowserPolicy.parse(view.getUrl()))) return;
-            boolean opening = navigation.loading() != null;
+            HttpUrl opening = navigation.loading();
             if (!navigation.commit(target)) return;
-            if (opening || stalled) {
+            if (opening != null || stalled) {
                 removeCallbacks(loadTimeout);
                 dismissSite();
+                // Bilah tujuan mengubah tinggi WebView. Tunggu tata letak baru dan
+                // sinkronkan frame yang sudah digambar sebelum mengembalikan fokus.
+                long request = ++visualRequest;
+                view.postOnAnimation(() -> {
+                    if (view != web || request != visualRequest || navigation.loading() != null) return;
+                    view.postVisualStateCallback(request, new WebView.VisualStateCallback() {
+                        @Override public void onComplete(long id) {
+                            if (view != web || id != visualRequest || !active || navigation.loading() != null) return;
+                            if (!address.hasFocus()) view.requestFocus();
+                            view.invalidate();
+                        }
+                    });
+                });
             }
-            if (!address.hasFocus()) address.setText(url);
+            if (!address.hasFocus() && !url.contentEquals(address.getText())) address.setText(url);
             state.edit().putString(profileName, url).apply();
             updateControls();
         }

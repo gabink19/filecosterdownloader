@@ -22,6 +22,8 @@ import java.util.function.Supplier;
 public final class BrowserSmokeRunner extends Instrumentation {
     private MainActivity app;
     private String stage = "startup";
+    private String detail = "";
+    private int round;
 
     @Override public void onCreate(Bundle args) {
         super.onCreate(args);
@@ -47,11 +49,12 @@ public final class BrowserSmokeRunner extends Instrumentation {
             tapLabel("Buka");
             waitPage("source");
             for (int i = 0; i < 3; ++i) {
-                tap(web(), .5f, .18f);
+                round = i + 1;
+                tapControl("A");
                 tapLabel("Pindah");
                 waitPage("destination");
-                tap(web(), .5f, .18f);
-                waitPage("clicked");
+                tapControl("BUTTON");
+                await("Play click", () -> "clicked".equals(find(app.browser, WebView.class, null).getTitle()));
                 tap(app.navBar, .1f, .5f);
                 await("Unduh", () -> app.currentPage == MainActivity.PAGE_HOME);
                 tap(app.navBar, .7f, .5f);
@@ -62,7 +65,10 @@ public final class BrowserSmokeRunner extends Instrumentation {
             result.putString("stream", "PASS_BROWSER_SWITCH: 3 round trips, touch, tabs, back");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable e) {
-            result.putString("stream", "FAIL_BROWSER_SWITCH: " + stage + " " + e.getClass().getSimpleName());
+            String failure = stage;
+            try { detail += " after=" + inspect(); } catch (Throwable ignored) {}
+            result.putString("stream", "FAIL_BROWSER_SWITCH: round=" + round + " " + failure + " "
+                    + e.getClass().getSimpleName() + " " + detail);
             finish(Activity.RESULT_CANCELED, result);
         }
     }
@@ -88,6 +94,38 @@ public final class BrowserSmokeRunner extends Instrumentation {
 
     private WebView web() throws Exception {
         return onUi(() -> find(app.browser, WebView.class, null));
+    }
+
+    // Ukur kesiapan gambar dan elemen secara terpisah dari judul halaman.
+    // Diagnostik hanya berupa geometri dan penghitung dari server loopback pengujian.
+    private String inspect() throws Exception {
+        CompletableFuture<String> result = new CompletableFuture<>();
+        WebView current = web();
+        onUi(() -> {
+            current.evaluateJavascript("JSON.stringify([document.readyState,innerWidth,innerHeight,"
+                    + "document.elementFromPoint(innerWidth*.5,innerHeight*.18)?.tagName,"
+                    + "window.testDown||0,window.testClick||0,document.title==='clicked',scrollY])",
+                    result::complete);
+            return true;
+        });
+        return result.get(5, TimeUnit.SECONDS);
+    }
+
+    private void tapControl(String tag) throws Exception {
+        stage = "draw " + tag;
+        WebView current = web();
+        CompletableFuture<Boolean> visible = new CompletableFuture<>();
+        onUi(() -> {
+            current.postVisualStateCallback(1, new WebView.VisualStateCallback() {
+                @Override public void onComplete(long id) { visible.complete(true); }
+            });
+            return true;
+        });
+        visible.get(6, TimeUnit.SECONDS);
+        detail = "before=" + inspect();
+        if (!detail.contains(tag)) throw new AssertionError("unexpected hit target");
+        stage = "tap " + tag;
+        tap(current, .5f, .18f);
     }
 
     private void waitPage(String title) throws Exception {

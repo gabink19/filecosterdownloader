@@ -27,7 +27,12 @@ class Page(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         body = ("""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
-            <style>body{margin:0}a,button{display:block;width:100%;height:42vh}</style>""" + page).encode()
+            <style>body{margin:0}a,button{display:block;width:100%;height:42vh}</style>
+            <script>
+            window.testDown=0; window.testClick=0;
+            addEventListener('pointerdown',()=>window.testDown++,true);
+            addEventListener('click',()=>window.testClick++,true);
+            </script>""" + page).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
