@@ -87,6 +87,7 @@ async function test() {
     await tab.close();
     await testTouch(page);
     await testRedirects(page);
+    await testApprovedMove(page);
     assert.deepEqual(errors, []);
     console.log('PASS: overlays, scroll, dynamic ads, click traps, login, player, iframe, links, popups, manual cleanup');
   } finally {
@@ -218,4 +219,31 @@ async function testRedirects(page) {
   await page.waitForURL('https://video.example.org/next', {timeout:4000});
   assert.deepEqual(requests, [], 'No ad navigation should reach the network');
   console.log('PASS: Play stays on page, synthetic redirects blocked, genuine link follows original URL');
+}
+
+// Lanjutkan ke situs pilihan pengguna saat pelindung ketukan Play masih aktif.
+async function testApprovedMove(page) {
+  const destination = 'https://read.example.net/story/42';
+  await page.route(destination, route => route.fulfill({
+    contentType: 'text/html',
+    body: `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+      <button id="ready" onclick="this.textContent='OK'">Lanjut</button>
+      <section id="feed"></section>
+      <script>
+        const feed = document.querySelector('#feed');
+        feed.innerHTML = '<div><span>Item</span></div>'.repeat(3000);
+        const ad = document.createElement('div');
+        ad.id = 'ad-slot';
+        ad.textContent = 'late';
+        feed.appendChild(ad);
+      </script>`
+  }));
+  await page.goto('https://video.example.org/player');
+  await page.locator('#play').tap({timeout:4000});
+  await page.goto(destination, {waitUntil:'domcontentloaded', timeout:7000});
+  await page.locator('#ready').tap({timeout:4000});
+  assert.equal(await page.locator('#ready').textContent(), 'OK');
+  assert.equal(page.url(), destination);
+  await page.locator('#ad-slot').waitFor({state:'hidden',timeout:8000});
+  console.log('PASS: explicit site change after Play, responsive destination with 6,000 elements');
 }

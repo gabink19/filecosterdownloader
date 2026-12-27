@@ -106,6 +106,57 @@ public class BrowserPolicyTest {
         }
     }
 
+    @Test public void approvedMoveIgnoresLateEventsFromOldPageUntilDestinationAppears() {
+        BrowserNavigation nav = new BrowserNavigation();
+        HttpUrl source = BrowserPolicy.parse("https://video.example.org/watch");
+        HttpUrl next = BrowserPolicy.parse("https://read.example.net/story");
+        HttpUrl landing = BrowserPolicy.parse("https://read.example.net/story/42");
+        nav.begin(source, false);
+        assertTrue(nav.commit(source));
+        assertEquals(ASK, nav.decide(next, true, "GET"));
+        nav.begin(next, false);
+        assertTrue(nav.useWebViewNetwork());
+        assertFalse(nav.commit(source));
+        assertSame(source, nav.visible());
+        assertSame(next, nav.loading());
+        assertEquals(ALLOW, nav.decide(next, true, "GET"));
+        assertEquals(ASK, nav.decide(BrowserPolicy.parse("https://other.test/"), true, "GET"));
+        assertTrue(nav.commit(landing));
+        assertNull(nav.loading());
+        assertSame(landing, nav.visible());
+        assertFalse(nav.useWebViewNetwork());
+        assertFalse(nav.commit(source));
+    }
+
+    @Test public void cancelTimeoutAndRetryKeepTheLastVisiblePage() {
+        BrowserNavigation nav = new BrowserNavigation();
+        HttpUrl source = BrowserPolicy.parse("https://video.example.org/watch");
+        HttpUrl next = BrowserPolicy.parse("https://read.example.net/article");
+        nav.begin(source, false);
+        assertFalse(nav.useWebViewNetwork());
+        nav.commit(source);
+        nav.begin(next, false);
+        nav.cancel();
+        assertSame(source, nav.visible());
+        assertNull(nav.loading());
+        assertTrue(nav.accepts(source));
+        assertFalse(nav.commit(next));
+        nav.begin(next, true);
+        assertTrue(nav.useWebViewNetwork());
+        assertTrue(nav.commit(next));
+        nav.clear();
+        assertNull(nav.visible());
+        assertFalse(nav.commit(next));
+    }
+
+    @Test public void previewShowsDestinationPathWithoutQueryOrFragment() {
+        HttpUrl target = BrowserPolicy.parse("https://example.net:8443/w/42?ref=home#view");
+        assertEquals("https://example.net:8443/w/42", BrowserNavigation.preview(target));
+        assertEquals("home", target.queryParameter("ref"));
+        assertThrows(IllegalArgumentException.class, () ->
+                new BrowserNavigation().begin(BrowserPolicy.parse("https://doubleclick.net/"), false));
+    }
+
     @Test public void dnsCachesSuccessAndRetriesAfterFailure() throws Exception {
         AtomicInteger calls = new AtomicInteger();
         Net.CachingDns dns = new Net.CachingDns(host -> {

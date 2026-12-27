@@ -260,23 +260,28 @@
   }
 
   // Periksa hanya bagian DOM yang berubah, sekali per frame. Tidak ada timer pemindaian berkala.
+  // Bagi pekerjaan untuk halaman panjang agar WebView sempat memproses ketukan.
   const added = new Set(), changed = new Set();
   let frame = 0;
   function drain() {
     frame = 0;
-    const items = new Set(changed);
+    const started = performance.now();
     for (const root of added) {
       if (!root.isConnected || added.has(root.parentElement)) continue;
-      items.add(root);
-      for (const el of root.querySelectorAll(candidates)) items.add(el);
+      changed.add(root);
+      for (const el of root.querySelectorAll(candidates)) changed.add(el);
     }
     added.clear();
-    changed.clear();
-    for (const el of items) {
-      if (!el.isConnected || !el.matches(candidates)) continue;
-      if (el.matches(controls)) inView.observe(el);
-      if (!probe(el)) check(el, false);
+    let processed = 0;
+    for (const el of changed) {
+      changed.delete(el);
+      if (el.isConnected && el.matches(candidates)) {
+        if (el.matches(controls)) inView.observe(el);
+        if (!probe(el)) check(el, false);
+      }
+      if (++processed % 16 === 0 && performance.now() - started >= 6) break;
     }
+    if (changed.size) frame = requestAnimationFrame(drain);
   }
   new MutationObserver(records => {
     for (const change of records) {
