@@ -18,8 +18,14 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
+import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
+
 /** Uji sentuhan di emulator kosong. Halaman lokal disediakan oleh tests/browser-pages.py. */
 public final class BrowserSmokeRunner extends Instrumentation {
+    private static final String LANDING = "http://localhost:18762/landing";
     private MainActivity app;
     private String stage = "startup";
     private String detail = "";
@@ -43,6 +49,21 @@ public final class BrowserSmokeRunner extends Instrumentation {
             await("browser visible", () -> app.browser != null && app.browser.isShown());
             await("WebView profile", () -> find(app.browser, WebView.class, null) != null);
             onUi(() -> {
+                // Hanya APK pengujian yang mengganti jawaban t.co. WebView dan sentuhan tetap asli.
+                app.browser.shortLinks = new OkHttpClient.Builder().addInterceptor(chain -> {
+                    String path = chain.request().url().encodedPath();
+                    Response.Builder reply = new Response.Builder().request(chain.request())
+                            .protocol(Protocol.HTTP_1_1).message("test");
+                    if (path.equals("/slow")) SystemClock.sleep(1400);
+                    if (path.equals("/missing"))
+                        return reply.code(404).body(ResponseBody.create("", null)).build();
+                    if (path.equals("/html"))
+                        return reply.code(200).body(ResponseBody.create(
+                                "<noscript><META http-equiv='refresh' content='0;URL=" + LANDING
+                                + "'></noscript>", null)).build();
+                    return reply.code(301).header("Location", LANDING)
+                            .body(ResponseBody.create("", null)).build();
+                }).build();
                 find(app.browser, EditText.class, null).setText("http://127.0.0.1:18761/start");
                 return true;
             });
@@ -50,7 +71,20 @@ public final class BrowserSmokeRunner extends Instrumentation {
             waitPage("source");
             for (int i = 0; i < 3; ++i) {
                 round = i + 1;
+                if (i == 1) {
+                    shortAnchor("slow");
+                    tapControl("A");
+                    tapLabel("Batal");
+                    SystemClock.sleep(1500);
+                    if (onUi(() -> find(app.browser, TextView.class, "Pindah") != null))
+                        throw new AssertionError("late redirect");
+                    shortAnchor("direct");
+                }
+                if (i == 2) shortAnchor("html");
                 tapControl("A");
+                if (i > 0) await("preview real host", () ->
+                        find(app.browser, TextView.class, LANDING) != null
+                        && "source".equals(find(app.browser, WebView.class, null).getTitle()));
                 tapLabel("Pindah");
                 waitPage("destination");
                 tapControl("BUTTON");
@@ -62,7 +96,17 @@ public final class BrowserSmokeRunner extends Instrumentation {
                 tapLabel("←");
                 waitPage("source");
             }
-            result.putString("stream", "PASS_BROWSER_SWITCH: 3 round trips, touch, tabs, back");
+            onUi(() -> {
+                find(app.browser, EditText.class, null).setText("https://t.co/missing");
+                return true;
+            });
+            tapLabel("Buka");
+            tapLabel("Coba lagi");
+            tapLabel("Tutup");
+            waitPage("source");
+            tapControl("A");
+            tapLabel("Tetap");
+            result.putString("stream", "PASS_BROWSER_SWITCH: 3 round trips, t.co cancel/301/HTML/404, touch, tabs, back");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable e) {
             String failure = stage;
@@ -109,6 +153,18 @@ public final class BrowserSmokeRunner extends Instrumentation {
             return true;
         });
         return result.get(5, TimeUnit.SECONDS);
+    }
+
+    private void shortAnchor(String slug) throws Exception {
+        stage = "prepare t.co " + slug;
+        CompletableFuture<String> ready = new CompletableFuture<>();
+        WebView current = web();
+        onUi(() -> {
+            current.evaluateJavascript("document.querySelector('a').href='https://t.co/" + slug + "'",
+                    ready::complete);
+            return true;
+        });
+        ready.get(5, TimeUnit.SECONDS);
     }
 
     private void tapControl(String tag) throws Exception {

@@ -8,11 +8,51 @@ import java.util.Collections;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import okhttp3.HttpUrl;
+import okhttp3.Protocol;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
 
 import static com.example.fcdownloader.BrowserPolicy.Navigation.*;
 import static org.junit.Assert.*;
 
 public class BrowserPolicyTest {
+    private HttpUrl shortDestination(int status, String answer) throws Exception {
+        Response.Builder reply = new Response.Builder()
+                .request(BrowserShortLink.request(HttpUrl.get("http://t.co/Example123?s=2#top")))
+                .protocol(Protocol.HTTP_1_1).message("test").code(status);
+        if (status >= 300) reply.header("Location", answer);
+        try (Response response = reply.body(ResponseBody.create(answer, null)).build()) {
+            assertEquals("https://t.co/Example123?s=2", response.request().url().toString());
+            assertNull(response.request().header("Cookie"));
+            return BrowserShortLink.destination(response);
+        }
+    }
+
+    @Test public void readsShortLinkRedirectsWithoutLoadingTheIntermediatePage() throws Exception {
+        HttpUrl target = HttpUrl.get("https://example.org/play?a=1&b=2#time");
+        for (int status : new int[]{301, 302, 303, 307, 308})
+            assertEquals(target, shortDestination(status, target.toString()));
+        assertEquals(target, shortDestination(200, "<head><meta name=\"referrer\" content=\"always\">"
+                + "<noscript><META http-equiv=\"refresh\" content=\"0;URL=https://example.org/play?a=1&amp;b=2#time\">"
+                + "</noscript></head>"));
+        assertEquals(target, shortDestination(200, "<meta content='0; url=https://example.org/play?a=1&b=2#time' http-equiv=refresh>"));
+        assertEquals(target, shortDestination(200,
+                "<script>window.opener = null; location.replace(\"https:\\/\\/example.org\\/play?a=1\\u0026b=2#time\")</script>"));
+    }
+
+    @Test public void ignoresSpoofedShortenersAndUnsafeResponses() throws Exception {
+        for (String input : new String[]{"https://t.co.example.org/link", "https://t.co:444/link",
+                "https://t.co/", "https://t.co/x/y", "https://user@t.co/test", "https://example.org/?t.co/abc"})
+            assertFalse(BrowserShortLink.matches(BrowserPolicy.parse(input)));
+        for (String url : new String[]{"https://t.co/loop", "https://doubleclick.net/ad",
+                "https://user@example.org/", "javascript:void(0)", "intent://app", "/relative"}) {
+            assertNull(shortDestination(302, url));
+            assertNull(shortDestination(200, "<meta http-equiv='refresh' content='0;URL=" + url + "'>"));
+        }
+        assertNull(shortDestination(200, "<a href='https://example.org/'>Continue</a>"));
+        assertNull(shortDestination(403, "https://example.org/"));
+    }
+
     @Test public void normalizesAddressesAndSearches() {
         assertEquals("https://example.org/watch", BrowserPolicy.address(" example.org/watch ").toString());
         assertEquals("http://localhost:8090/", BrowserPolicy.address("http://localhost:8090").toString());

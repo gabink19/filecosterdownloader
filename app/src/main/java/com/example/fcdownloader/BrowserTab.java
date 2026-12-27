@@ -36,14 +36,18 @@ import androidx.webkit.WebViewFeature;
 import androidx.webkit.WebViewRenderProcess;
 import androidx.webkit.WebViewRenderProcessClient;
 
+import java.io.IOException;
 import java.net.UnknownHostException;
 import java.util.Collections;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
+import okhttp3.Call;
+import okhttp3.Callback;
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
+import okhttp3.Response;
 
 /** Satu tab per profil PIN, terpisah dari WebView pratinjau dan pekerja unduhan. */
 final class BrowserTab extends LinearLayout {
@@ -67,6 +71,9 @@ final class BrowserTab extends LinearLayout {
     private final TextView siteLabel, siteStatus, stayButton, moveButton;
     private final BrowserNavigation navigation = new BrowserNavigation();
     private HttpUrl pendingSite;
+    Call.Factory shortLinks;
+    private Call resolving;
+    private final Runnable resolveTimeout = () -> finishLookup(resolving, null);
     private boolean retrySite, stalled;
     private final Runnable expireSite = this::dismissSite;
     private final Runnable loadTimeout = () -> failOpening("Waktu muat habis");
@@ -195,17 +202,76 @@ final class BrowserTab extends LinearLayout {
         siteBar.setVisibility(VISIBLE);
     }
 
-    private void offerSite(HttpUrl target) {
-        if (!active || pendingSite != null) return;
+    private void offerSite(HttpUrl target, boolean gesture) {
+        if (!active || stalled) return;
+        if (pendingSite != null) {
+            // Ketukan baru boleh mengganti tawaran lama. Skrip tidak boleh menggantinya.
+            if (!gesture) return;
+            dismissSite();
+        }
         // Pengalihan ke host lain masih perlu persetujuan, termasuk saat sedang memuat.
         if (navigation.loading() != null) cancelOpening();
+        if (BrowserShortLink.matches(target)) {
+            if (gesture) resolveLink(target);
+            else {
+                // Jangan menghubungi t.co otomatis atas permintaan skrip.
+                pendingSite = target;
+                showDestination(target, "Tautan pendek t.co", "Tetap", "Periksa");
+                siteBar.postDelayed(expireSite, 12000);
+            }
+        } else confirmSite(target, true);
+    }
+
+    private void confirmSite(HttpUrl target, boolean expire) {
         pendingSite = target;
         retrySite = false;
         showDestination(target, "Buka situs lain?", "Tetap", "Pindah");
-        siteBar.postDelayed(expireSite, 12000);
+        if (expire) siteBar.postDelayed(expireSite, 12000);
+    }
+
+    private void resolveLink(HttpUrl link) {
+        dismissSite();
+        hideKeyboard();
+        pendingSite = link;
+        showDestination(link, "Memeriksa tujuan t.co…", "Batal", null);
+        resolving = shortLinks.newCall(BrowserShortLink.request(link));
+        // Batasi waktu tunggu UI juga saat DNS belum selesai.
+        postDelayed(resolveTimeout, 10000);
+        resolving.enqueue(new Callback() {
+            @Override public void onFailure(Call call, IOException error) {
+                post(() -> finishLookup(call, null));
+            }
+
+            @Override public void onResponse(Call call, Response response) {
+                try (Response closeable = response) {
+                    HttpUrl target = BrowserShortLink.destination(closeable);
+                    post(() -> finishLookup(call, target));
+                } catch (IOException e) {
+                    onFailure(call, e);
+                }
+            }
+        });
+    }
+
+    private void finishLookup(Call call, HttpUrl target) {
+        if (call == null || resolving != call) return;
+        removeCallbacks(resolveTimeout);
+        resolving = null;
+        if (target == null) {
+            call.cancel();
+            retrySite = true;
+            showDestination(pendingSite, "Tujuan t.co tidak tersedia", "Tutup", "Coba lagi");
+            return;
+        }
+        confirmSite(target, false);
     }
 
     private void dismissSite() {
+        removeCallbacks(resolveTimeout);
+        if (resolving != null) {
+            resolving.cancel();
+            resolving = null;
+        }
         siteBar.removeCallbacks(expireSite);
         siteBar.setVisibility(GONE);
         pendingSite = null;
@@ -318,6 +384,8 @@ final class BrowserTab extends LinearLayout {
         } catch (UnknownHostException ignored) {
             network = null;
         }
+        shortLinks = network != null && Net.enabled ? network : new OkHttpClient.Builder()
+                .followRedirects(false).followSslRedirects(false).build();
         profile.getServiceWorkerController().setServiceWorkerClient(WORKER_FILTER);
         boolean earlyFilter = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT);
         if (earlyFilter) WebViewCompat.addDocumentStartJavaScript(web, FILTER, Collections.singleton("*"));
@@ -393,6 +461,14 @@ final class BrowserTab extends LinearLayout {
     }
 
     private void open(HttpUrl url, boolean retry) {
+        if (BrowserShortLink.matches(url)) {
+            if (navigation.loading() != null) {
+                cancelOpening();
+                web.stopLoading();
+            }
+            resolveLink(url);
+            return;
+        }
         WebView owner = web;
         // loadUrl mengganti permintaan lama. stopLoading di sini ikut membatalkan
         // navigasi saat callback halaman sebelumnya belum selesai.
@@ -536,7 +612,8 @@ final class BrowserTab extends LinearLayout {
             BrowserPolicy.Navigation action = navigation.decide(
                     target, request.isForMainFrame(), request.getMethod());
             if (action == BrowserPolicy.Navigation.ASK &&
-                    (navigation.loading() == null || request.isRedirect())) offerSite(target);
+                    (navigation.loading() == null || request.isRedirect() || request.hasGesture()))
+                offerSite(target, request.hasGesture());
             return action != BrowserPolicy.Navigation.ALLOW;
         }
 
