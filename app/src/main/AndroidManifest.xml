@@ -14,6 +14,8 @@
         android:maxSdkVersion="28" />
 
     <application
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="Filecoster Downloader"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"

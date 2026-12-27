@@ -25,13 +25,13 @@ public class FuturisticNavBar extends View {
         void onTabSelected(int index);
     }
 
-    private static final String[] LABELS = {"Unduh", "Video Saya", "Riwayat", "Lainnya"};
+    private static final String[] LABELS = {"Unduh", "Video Saya", "Riwayat", "Browser", "Lainnya"};
     private int selectedIndex = 0;
     private float animPos = 0f;
     private int pressedIndex = -1;
     private float pressScale = 1f;
     private float pulsePhase = 0f;
-    private final String[] badges = {"", "", "", ""};
+    private final String[] badges = new String[LABELS.length];
 
     private ValueAnimator posAnim;
     private ValueAnimator pressAnim;
@@ -315,6 +315,9 @@ public class FuturisticNavBar extends View {
             textPaint.setColor(textColor);
             textPaint.setTypeface(activeFrac > 0.5f ? Ui.DISPLAY : Ui.MEDIUM);
             float textY = dockRect.bottom - Ui.dp(ctx, 8.5f);
+            float width = textPaint.measureText(LABELS[i]);
+            float maxWidth = slotW - Ui.dp(ctx, 8);
+            if (width > maxWidth) textPaint.setTextSize(textPaint.getTextSize() * maxWidth / width);
             c.drawText(LABELS[i], cx, textY, textPaint);
 
             // Badge jumlah (mis. jumlah video siap unduh)
@@ -372,7 +375,12 @@ public class FuturisticNavBar extends View {
                 path.lineTo(cx + r * 0.38f, cy + r * 0.26f);
                 c.drawPath(path, p);
                 break;
-            case 3: // Lainnya: grid kontrol 2x2 cyber (3 kotak + 1 berlian)
+            case 3: // Browser
+                c.drawCircle(cx, cy, r, p);
+                c.drawOval(cx - r * 0.46f, cy - r, cx + r * 0.46f, cy + r, p);
+                c.drawLine(cx - r, cy, cx + r, cy, p);
+                break;
+            case 4: // Lainnya: grid kontrol 2x2 cyber (3 kotak + 1 berlian)
                 float g = r * 0.16f;
                 float s = r * 0.68f;
                 c.drawRoundRect(new RectF(cx - g - s, cy - g - s, cx - g, cy - g), r * 0.18f, r * 0.18f, p);

@@ -1,0 +1,71 @@
+package com.example.fcdownloader;
+
+import org.junit.Test;
+
+import java.net.InetAddress;
+import java.net.UnknownHostException;
+import java.util.Collections;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import okhttp3.HttpUrl;
+
+import static org.junit.Assert.*;
+
+public class BrowserPolicyTest {
+    @Test public void normalizesAddressesAndSearches() {
+        assertEquals("https://example.org/watch", BrowserPolicy.address(" example.org/watch ").toString());
+        assertEquals("http://localhost:8090/", BrowserPolicy.address("http://localhost:8090").toString());
+        assertEquals("https://example.org:8080/", BrowserPolicy.address("example.org:8080").toString());
+        HttpUrl query = BrowserPolicy.address("musik & film + game");
+        assertEquals("www.google.com", query.host());
+        assertEquals("musik & film + game", query.queryParameter("q"));
+    }
+
+    @Test public void rejectsExternalSchemesAndCredentials() {
+        for (String input : new String[]{"", "intent://app", "javascript:alert(1)",
+                "file:///data", "content://media", "data:text/html,x", "ftp://example.org",
+                "https://user@example.org/", "https://example.org\\@second.org/"}) {
+            assertNull(input, BrowserPolicy.address(input));
+        }
+    }
+
+    @Test public void blocksHostAndSubdomainIncludingCaseAndRootDot() {
+        for (String url : new String[]{"https://DOUBLECLICK.net/", "https://cdn.popads.net./",
+                "https://x.y.googlesyndication.com/a", "https://ads2.example.org/video",
+                "https://example.org/ads/banner.png", "https://example.org/player/VAST.xml"}) {
+            assertFalse(url, BrowserPolicy.allowed(BrowserPolicy.parse(url)));
+        }
+    }
+
+    @Test public void allowsLookalikesMediaAndQueryStrings() {
+        for (String url : new String[]{"https://notdoubleclick.net/", "https://popads.net.example.org/",
+                "https://www.google.com/search?q=doubleclick.net", "https://example.org/downloads/playlist.m3u8",
+                "https://example.org/videos/movie.mp4?next=/ads/banner", "https://example.org/adventures"}) {
+            assertTrue(url, BrowserPolicy.allowed(BrowserPolicy.parse(url)));
+        }
+    }
+
+    @Test public void dnsCachesSuccessAndRetriesAfterFailure() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        Net.CachingDns dns = new Net.CachingDns(host -> {
+            if (calls.incrementAndGet() == 1) throw new UnknownHostException(host);
+            return Collections.singletonList(InetAddress.getLoopbackAddress());
+        });
+        assertThrows(UnknownHostException.class, () -> dns.lookup("example.org"));
+        assertEquals(dns.lookup("example.org"), dns.lookup("example.org"));
+        assertEquals(2, calls.get());
+        dns.lookup("example.com");
+        assertEquals(3, calls.get());
+    }
+
+    @Test public void isolatedClientDoesNotFollowOrStoreCookies() throws Exception {
+        okhttp3.OkHttpClient client = Net.browserClient();
+        assertFalse(client.followRedirects());
+        assertFalse(client.followSslRedirects());
+        assertSame(okhttp3.CookieJar.NO_COOKIES, client.cookieJar());
+        assertNotSame(Net.client().connectionPool(), client.connectionPool());
+        assertSame(Net.client().dns(), client.dns());
+        assertEquals("8.8.8.8", Net.BOOTSTRAP[0]);
+        assertEquals("https://dns.google/dns-query", Net.DOH_URL);
+    }
+}

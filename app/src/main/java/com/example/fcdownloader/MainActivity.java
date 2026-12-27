@@ -405,8 +405,10 @@ public class MainActivity extends Activity {
     boolean decoy, locked;
     long stoppedAt;
 
-    // tampilan baru: empat halaman dengan navigasi bawah futuristik
-    static final int PAGE_HOME = 0, PAGE_VIDEOS = 1, PAGE_HISTORY = 2, PAGE_MORE = 3;
+    // Browser berada di luar ScrollView agar bisa menggulir halaman web sendiri.
+    static final int PAGE_HOME = 0, PAGE_VIDEOS = 1, PAGE_HISTORY = 2, PAGE_BROWSER = 3, PAGE_MORE = 4;
+    FrameLayout browserHost;
+    BrowserTab browser;
     LinearLayout pageHome, pageVideos, pageHistory, pageMore, progressCard, listCard, recentCard, recentBox, advancedBody;
     FuturisticNavBar navBar;
     TextView navHome, navHistory, navMore, recentEmpty, logChevron;
@@ -912,10 +914,10 @@ public class MainActivity extends Activity {
         batteryBtn.setTextSize(13);
         brow.addView(batteryBtn);
         basic.addView(brow, Ui.fill(this, 4));
-        adBox = Ui.check(this, "Blokir iklan", prefs.getBoolean("ads", true));
+        adBox = Ui.check(this, "Blokir iklan di pratinjau unduhan", prefs.getBoolean("ads", true));
         adBlock = adBox.isChecked();
         basic.addView(adBox, Ui.fill(this, 10));
-        dnsBox = Ui.check(this, "Buka situs yang diblokir provider (DNS Google 8.8.8.8)", prefs.getBoolean("dns", true));
+        dnsBox = Ui.check(this, "DNS Google 8.8.8.8 untuk pratinjau unduhan", prefs.getBoolean("dns", true));
         Net.enabled = dnsBox.isChecked();
         basic.addView(dnsBox, Ui.fill(this, 4));
         askDelWatchedBox = Ui.check(this, "Tanyakan hapus video setelah ditonton >90%",
@@ -1058,6 +1060,9 @@ public class MainActivity extends Activity {
         navBar.setOnTabSelectListener(this::showPage);
         LinearLayout shell = Ui.col(this);
         shell.addView(scroll, new LinearLayout.LayoutParams(MATCH, 0, 1));
+        browserHost = new FrameLayout(this);
+        browserHost.setVisibility(View.GONE);
+        shell.addView(browserHost, new LinearLayout.LayoutParams(MATCH, 0, 1));
         shell.addView(navBar, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         // lapisan hitam: layar tampak mati tapi aplikasi tetap bekerja
@@ -1297,8 +1302,17 @@ public class MainActivity extends Activity {
     void showPage(int page) {
         boolean changed = currentPage != page;
         currentPage = page;
-        LinearLayout[] pages = {pageHome, pageVideos, pageHistory, pageMore};
+        boolean browsing = page == PAGE_BROWSER;
+        mainScroll.setVisibility(browsing ? View.GONE : View.VISIBLE);
+        browserHost.setVisibility(browsing ? View.VISIBLE : View.GONE);
+        if (browsing && browser == null) {
+            browser = new BrowserTab(this, key("browser"), this::useBrowserLink);
+            browserHost.addView(browser);
+        }
+        if (changed && browser != null) browser.setActive(browsing);
+        LinearLayout[] pages = {pageHome, pageVideos, pageHistory, null, pageMore};
         for (int i = 0; i < pages.length; i++) {
+            if (pages[i] == null) continue;
             if (i == page) {
                 pages[i].setVisibility(View.VISIBLE);
                 if (changed) {
@@ -1314,6 +1328,26 @@ public class MainActivity extends Activity {
         if (changed) mainScroll.scrollTo(0, 0);
         if (page == PAGE_VIDEOS) loadLibrary();
         if (page == PAGE_HISTORY) renderHistory();
+    }
+
+    void useBrowserLink(String url) {
+        if (locked || currentPage != PAGE_BROWSER) return;
+        if (mode == Mode.SCAN || mode == Mode.CAPTURE) {
+            android.widget.Toast.makeText(this, "Tunggu pemindaian selesai untuk mengirim link.",
+                    android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
+        // Hanya alamat yang dikirim. Cookie Browser tetap di profilnya.
+        showPage(PAGE_HOME);
+        urlInput.setText(url);
+        setStatus("Link dari Browser siap. Pilih Buka & deteksi video atau pindai folder.", Ui.ION);
+    }
+
+    void closeBrowser() {
+        if (browser == null) return;
+        browserHost.removeView(browser);
+        browser.destroy();
+        browser = null;
     }
 
     TextView navItem(String icon, String label) {
@@ -4208,6 +4242,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onStop() {
         super.onStop();
+        if (browser != null) browser.setActive(false);
         stoppedAt = SystemClock.elapsedRealtime();
         boolean keep = mode != Mode.IDLE && keepBox.isChecked() && KeepAliveService.running;
         if (keep) {
@@ -4233,6 +4268,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        closeBrowser();
         cancelConvertQueue();
         dismissSniffDialog();
         sniffSeq++;
@@ -4265,6 +4301,7 @@ public class MainActivity extends Activity {
                 showLock(PIN_UNLOCK);
             }
         }
+        if (currentPage == PAGE_BROWSER && browser != null && !locked) browser.setActive(true);
         if (currentPage == PAGE_VIDEOS && !libItems.isEmpty()) renderLibrary(null);   // perbarui penanda tonton
         if (!dlMap.isEmpty() || !dlQueue.isEmpty() || !hlsJobs.isEmpty()) startTracker();
         if (mode == Mode.CAPTURE && paused) {
@@ -5252,6 +5289,8 @@ public class MainActivity extends Activity {
         loadingPrefs = true;
         urlInput.setText(prefs.getString(key("url"), ""));
         loadingPrefs = false;
+        if (profileChanged) closeBrowser();
+        else if (currentPage == PAGE_BROWSER && browser != null) browser.setActive(true);
         if (decoy || profileChanged) {
             // Lepas pekerjaan profil sebelumnya. DownloadManager tetap menyelesaikan file yang sedang diunduh.
             if (mode != Mode.IDLE || hasActiveDownloads()) {
@@ -5795,6 +5834,9 @@ public class MainActivity extends Activity {
         }
         if (libSelectMode) setLibSelectMode(false);
         else if (darkOverlay.getVisibility() == View.VISIBLE) setDark(false);
+        else if (currentPage == PAGE_BROWSER) {
+            if (browser == null || !browser.back()) showPage(PAGE_HOME);
+        }
         else if (previewOpen && mode != Mode.SCAN && mode != Mode.CAPTURE && web.canGoBack()) {
             web.goBack();
             refreshWebNav();

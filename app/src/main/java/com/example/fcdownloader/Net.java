@@ -5,6 +5,8 @@ import android.webkit.CookieManager;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 
+import androidx.webkit.WebResourceResponseCompat;
+
 import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
@@ -18,6 +20,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.Cookie;
@@ -48,6 +52,7 @@ final class Net {
     static volatile boolean enabled = true;
 
     private static OkHttpClient client;
+    private static Dns resolver;
 
     static boolean isCloudflareChallengeHost(Uri uri) {
         return uri != null
@@ -64,8 +69,8 @@ final class Net {
 
     private Net() { }
 
-    static synchronized OkHttpClient client() throws UnknownHostException {
-        if (client == null) {
+    private static synchronized Dns resolver() throws UnknownHostException {
+        if (resolver == null) {
             OkHttpClient base = new OkHttpClient.Builder()
                     .connectTimeout(15, TimeUnit.SECONDS)
                     .readTimeout(30, TimeUnit.SECONDS)
@@ -78,8 +83,18 @@ final class Net {
                     .url(HttpUrl.get(DOH_URL))
                     .bootstrapDnsHosts(boot)
                     .build();
-            client = base.newBuilder()
-                    .dns(new CachingDns(doh))
+            resolver = new CachingDns(doh);
+        }
+        return resolver;
+    }
+
+    static synchronized OkHttpClient client() throws UnknownHostException {
+        if (client == null) {
+            client = new OkHttpClient.Builder()
+                    .connectTimeout(15, TimeUnit.SECONDS)
+                    .readTimeout(30, TimeUnit.SECONDS)
+                    .writeTimeout(30, TimeUnit.SECONDS)
+                    .dns(resolver())
                     .cookieJar(new WebViewCookieJar())
                     .followRedirects(true)
                     .followSslRedirects(true)
@@ -91,22 +106,41 @@ final class Net {
     /** Jawaban DNS disimpan 5 menit agar tiap gambar/skrip tidak memicu permintaan DNS baru. */
     static final class CachingDns implements Dns {
         final Dns inner;
-        final Map<String, Object[]> cache = new ConcurrentHashMap<>();   // host -> {List<InetAddress>, kedaluwarsa}
+        final Map<String, FutureTask<Answer>> cache = new ConcurrentHashMap<>();
+
+        static final class Answer {
+            final List<InetAddress> addresses;
+            final long expires = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DNS_CACHE_MS);
+
+            Answer(List<InetAddress> addresses) {
+                this.addresses = addresses;
+            }
+        }
 
         CachingDns(Dns inner) {
             this.inner = inner;
         }
 
         @Override
-        @SuppressWarnings("unchecked")
         public List<InetAddress> lookup(String host) throws UnknownHostException {
-            Object[] e = cache.get(host);
-            long now = System.currentTimeMillis();
-            if (e != null && (Long) e[1] > now) return (List<InetAddress>) e[0];
-            List<InetAddress> r = inner.lookup(host);
-            if (cache.size() > 500) cache.clear();
-            cache.put(host, new Object[]{r, now + DNS_CACHE_MS});
-            return r;
+            // Gambar dan skrip satu host dapat diminta bersamaan. Jalankan satu kueri DNS saja.
+            while (true) {
+                if (cache.size() > 500) cache.clear();
+                FutureTask<Answer> task = cache.computeIfAbsent(host,
+                        key -> new FutureTask<>(() -> new Answer(inner.lookup(key))));
+                task.run();
+                try {
+                    Answer result = task.get();
+                    if (System.nanoTime() - result.expires < 0) return result.addresses;
+                    cache.remove(host, task);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new UnknownHostException(host);
+                } catch (ExecutionException e) {
+                    cache.remove(host, task);
+                    throw (UnknownHostException) new UnknownHostException(host).initCause(e.getCause());
+                }
+            }
         }
     }
 
@@ -139,6 +173,27 @@ final class Net {
      */
     static WebResourceResponse fetch(WebResourceRequest req) {
         if (!enabled || req == null) return null;
+        return fetch(req, null, false);
+    }
+
+    /** Hanya cache DNS yang dibagi. Setiap profil punya koneksi sendiri tanpa cookie pemindai. */
+    static OkHttpClient browserClient() throws UnknownHostException {
+        return new OkHttpClient.Builder()
+                .dns(resolver())
+                .cookieJar(CookieJar.NO_COOKIES)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .build();
+    }
+
+    static WebResourceResponse blocked() {
+        return new WebResourceResponse("text/plain", "UTF-8", 403, "Blocked",
+                Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
+    }
+
+    static WebResourceResponse fetch(WebResourceRequest req, OkHttpClient browser, boolean cookieHeaders) {
+        boolean isolated = browser != null;
         String method = req.getMethod() == null ? "GET" : req.getMethod().toUpperCase(Locale.ROOT);
         if (!method.equals("GET") && !method.equals("HEAD")) return null;   // isi POST tidak bisa dibaca dari WebView
         Uri u = req.getUrl();
@@ -156,11 +211,26 @@ final class Net {
                     String lk = k.toLowerCase(Locale.ROOT);
                     // gzip dibuka OkHttp sendiri; header kondisional bisa menghasilkan 304 yang tidak boleh dikembalikan
                     if (lk.equals("accept-encoding") || lk.equals("if-none-match") || lk.equals("if-modified-since")
-                            || lk.equals("cookie") || lk.equals("content-length")) continue;
+                            || (lk.equals("cookie") && !cookieHeaders) || lk.equals("content-length")) continue;
                     rb.header(k, e.getValue());
                 }
             }
-            r = client().newCall(rb.build()).execute();
+            r = (isolated ? browser : client()).newCall(rb.build()).execute();
+            if (isolated) {
+                // Jangan teruskan Cookie/Authorization sendiri ke tujuan pengalihan.
+                // Chromium menangani 3xx, autentikasi dan unduhan dengan konteks situs asli.
+                if (r.isRedirect()) {
+                    String location = r.header("Location");
+                    HttpUrl next = location == null ? null : r.request().url().resolve(location);
+                    r.close();
+                    return BrowserPolicy.allowed(next) ? null : blocked();
+                }
+                if ((!cookieHeaders && r.header("Set-Cookie") != null) || r.code() == 401
+                        || r.header("Content-Disposition", "").toLowerCase(Locale.ROOT).contains("attachment")) {
+                    r.close();
+                    return null;
+                }
+            }
             if (req.isForMainFrame() && r.priorResponse() != null) {
                 // Halaman utama dialihkan: WebView harus pindah ke alamat akhir agar link relatif benar.
                 String target = r.request().url().toString();
@@ -189,6 +259,12 @@ final class Net {
                 out.put(name, String.join(", ", r.headers(name)));
             }
             String reason = r.message() == null || r.message().trim().isEmpty() ? "OK" : r.message();
+            if (cookieHeaders) {
+                WebResourceResponseCompat response = new WebResourceResponseCompat(
+                        mime, charset, code, reason, out, body.byteStream());
+                response.setCookies(r.headers("Set-Cookie"));
+                return response.toWebResourceResponse();
+            }
             return new WebResourceResponse(mime, charset, code, reason, out, body.byteStream());
         } catch (Exception e) {
             if (r != null) r.close();
