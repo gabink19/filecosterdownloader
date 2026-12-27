@@ -26,19 +26,52 @@
   // Hentikan window.open dari skrip iklan saat pengguna menyentuh halaman atau pemutar.
   // Tautan HTML biasa, termasuk target="_blank", tetap ditangani WebView.
   const open = window.open;
-  let pressed = null;
+  const mediaTap = 'video,.jwplayer,.video-js,.plyr,.video-player,.ytp-chrome-bottom,' +
+    '.vjs-big-play-button,.jw-icon-playback,.ytp-large-play-button,[data-plyr=play],' +
+    '#play,.play-button,.play-btn,[aria-label="play" i],[aria-label="putar" i]';
+  let pressed = null, expected = '', playing = false, until = 0;
+  const recent = () => performance.now() < until;
+  function hijack(url) {
+    return recent() && (playing || (expected && url !== expected));
+  }
   for (const type of ['pointerdown', 'click', 'keydown']) {
     window.addEventListener(type, event => {
-      if (!event.isTrusted) return;
-      pressed = event.target.closest?.('a[href],button,[role=button],input[type=button]') || null;
+      if (!event.isTrusted) {
+        const link = event.target.closest?.('a[href]');
+        if (type === 'click' && link && hijack(link.href)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+        return;
+      }
+      // Simpan href sebelum skrip situs mengubah tautan di tengah ketukan.
+      const control = event.target.closest?.('a[href],button,[role=button],input[type=button]');
+      if (type === 'click' && recent() && control === pressed) return;
+      pressed = control;
+      expected = control?.matches('a[href]') && /^https?:$/.test(control.protocol) ? control.href : '';
+      playing = !expected && !!event.target.closest?.(mediaTap);
+      until = performance.now() + 1500;
     }, true);
   }
+  // location.assign/replace dapat dipanggil dari penangkap klik tanpa lapisan DOM.
+  // Jaga juga URL perantara pada host yang sama. Kunci host utama tetap ada di WebView.
+  window.navigation?.addEventListener('navigate', event => {
+    if (!event.cancelable || event.hashChange || event.formData ||
+        event.navigationType === 'traverse' || event.navigationType === 'reload') return;
+    if (hijack(event.destination.url)) event.preventDefault();
+  });
+  // Klik pada anchor yang belum dipasang di DOM tidak melewati listener window.
+  const anchorClick = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function () {
+    if (!this.isConnected && hijack(this.href)) return;
+    return anchorClick.call(this);
+  };
   window.open = function (url, ...args) {
-    if (!navigator.userActivation?.isActive || !pressed || !pressed.isConnected) return null;
+    if (!recent() || !navigator.userActivation?.isActive || !pressed?.isConnected) return null;
     let target;
     try { target = new URL(url, document.baseURI); } catch (_) { return null; }
-    if (!/^https?:$/.test(target.protocol)) return null;
-    if (pressed.matches('a[href]') ? pressed.href !== target.href : target.origin !== location.origin) return null;
+    if (!/^https?:$/.test(target.protocol) || hijack(target.href)) return null;
+    if (expected ? expected !== target.href : target.origin !== location.origin) return null;
     pressed = null;
     return open.call(window, target.href, ...args);
   };

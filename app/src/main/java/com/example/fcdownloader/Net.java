@@ -187,6 +187,12 @@ final class Net {
                 .build();
     }
 
+    // Respons 204 mempertahankan dokumen aktif saat navigasi utama ditolak.
+    static WebResourceResponse stayOnPage() {
+        return new WebResourceResponse("text/plain", "UTF-8", 204, "No Content",
+                Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
+    }
+
     static WebResourceResponse blocked() {
         return new WebResourceResponse("text/plain", "UTF-8", 403, "Blocked",
                 Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
@@ -223,7 +229,8 @@ final class Net {
                     String location = r.header("Location");
                     HttpUrl next = location == null ? null : r.request().url().resolve(location);
                     r.close();
-                    return BrowserPolicy.allowed(next) ? null : blocked();
+                    if (BrowserPolicy.allowed(next)) return null;
+                    return req.isForMainFrame() ? stayOnPage() : blocked();
                 }
                 if ((!cookieHeaders && r.header("Set-Cookie") != null) || r.code() == 401
                         || r.header("Content-Disposition", "").toLowerCase(Locale.ROOT).contains("attachment")) {

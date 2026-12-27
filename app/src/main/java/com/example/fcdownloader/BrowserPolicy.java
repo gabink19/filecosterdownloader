@@ -117,6 +117,23 @@ final class BrowserPolicy {
         }
     }
 
+    enum Navigation { ALLOW, ASK, BLOCK }
+
+    // Ketukan asli juga bisa ditangkap lapisan iklan. Hanya UI aplikasi boleh memilih
+    // host baru untuk halaman utama. Iframe, media, dan CDN tetap boleh lintas situs.
+    static Navigation navigation(HttpUrl site, HttpUrl target, boolean mainFrame, String method) {
+        if (!allowed(target)) return Navigation.BLOCK;
+        if (!mainFrame) return Navigation.ALLOW;
+        if (site == null) return Navigation.BLOCK;
+        String from = site.host(), to = target.host();
+        boolean sameHost = from.equals(to) || from.equals("www." + to) || to.equals("www." + from);
+        boolean sameEndpoint = site.scheme().equals(target.scheme()) && site.port() == target.port();
+        boolean upgrade = !site.isHttps() && target.isHttps() && site.port() == 80 && target.port() == 443;
+        if (sameHost && (sameEndpoint || upgrade)) return Navigation.ALLOW;
+        // Jangan mengulang POST atau mengirim isi formulir ke situs lain.
+        return "GET".equalsIgnoreCase(method) ? Navigation.ASK : Navigation.BLOCK;
+    }
+
     static boolean allowed(HttpUrl url) {
         return url != null && !isAd(url);
     }

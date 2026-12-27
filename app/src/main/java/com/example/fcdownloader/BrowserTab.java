@@ -13,7 +13,9 @@ import android.webkit.CookieManager;
 import android.webkit.JsPromptResult;
 import android.webkit.JsResult;
 import android.webkit.ServiceWorkerClient;
+import android.webkit.WebBackForwardList;
 import android.webkit.WebChromeClient;
+import android.webkit.WebHistoryItem;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -55,6 +57,11 @@ final class BrowserTab extends LinearLayout {
     private final EditText address;
     private final TextView previous, next, transfer, message;
     private final ProgressBar progress;
+    private final LinearLayout siteBar;
+    private final TextView siteLabel;
+    private volatile HttpUrl site;
+    private HttpUrl pendingSite;
+    private final Runnable expireSite = this::dismissSite;
     private WebView web;
     private Profile profile;
     private OkHttpClient network;
@@ -101,11 +108,26 @@ final class BrowserTab extends LinearLayout {
         message.setPadding(pad * 2, pad, pad * 2, pad);
         addView(message, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1));
 
+        // Bilah native di luar WebView. Skrip halaman tidak bisa menekan tombol Pindah.
+        siteBar = Ui.row(context);
+        siteBar.setBackgroundColor(Ui.PANEL_HI);
+        siteBar.setPadding(pad, 0, pad, 0);
+        siteBar.setVisibility(GONE);
+        siteLabel = Ui.text(context, "", 13, Ui.TEXT, Ui.MEDIUM);
+        siteLabel.setSingleLine(true);
+        siteLabel.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        siteBar.addView(siteLabel, Ui.weight(1));
+        siteButton("Tetap", Ui.MUTED, this::dismissSite);
+        siteButton("Pindah", Ui.ION, () -> {
+            if (active && web != null && pendingSite != null) open(pendingSite);
+        });
+        addView(siteBar);
+
         LinearLayout tools = Ui.row(context);
         tools.setPadding(pad, 0, pad, 0);
         previous = tool(tools, "←", "Kembali", 1, this::back);
-        next = tool(tools, "→", "Maju", 1, () -> web.goForward());
-        tool(tools, "↻", "Muat ulang", 1, () -> web.reload());
+        next = tool(tools, "→", "Maju", 1, () -> history(1));
+        tool(tools, "↻", "Muat ulang", 1, () -> { dismissSite(); web.reload(); });
         tool(tools, "Bersihkan", "Singkirkan iklan melayang di halaman ini", 2, this::cleanPage);
         transfer = tool(tools, "Ke Unduh", "Kirim alamat ke Unduh", 2, this::transferLink);
         tool(tools, "Hapus sesi", "Hapus sesi browser", 2, this::confirmClear);
@@ -132,6 +154,32 @@ final class BrowserTab extends LinearLayout {
         item.setOnClickListener(v -> { if (web != null) action.run(); });
         row.addView(item, new LayoutParams(0, Ui.dp(getContext(), 48), weight));
         return item;
+    }
+
+    private void siteButton(String label, int color, Runnable action) {
+        TextView button = Ui.text(getContext(), label, 14, color, Ui.MEDIUM);
+        button.setGravity(Gravity.CENTER);
+        button.setFocusable(true);
+        button.setOnClickListener(v -> action.run());
+        siteBar.addView(button, Ui.lp(Ui.dp(getContext(), 68), Ui.dp(getContext(), 48)));
+    }
+
+    private void offerSite(HttpUrl target) {
+        // Jangan ganti tujuan saat pengguna sedang membaca atau menekan tombol.
+        if (!active || pendingSite != null) return;
+        pendingSite = target;
+        String destination = (target.isHttps() ? "" : "http://") + target.host();
+        if (target.port() != HttpUrl.defaultPort(target.scheme())) destination += ":" + target.port();
+        siteLabel.setText(destination);
+        siteLabel.setContentDescription("Pindah ke " + destination + "?");
+        siteBar.setVisibility(VISIBLE);
+        siteBar.postDelayed(expireSite, 12000);
+    }
+
+    private void dismissSite() {
+        siteBar.removeCallbacks(expireSite);
+        siteBar.setVisibility(GONE);
+        pendingSite = null;
     }
 
     private void openProfile() {
@@ -203,6 +251,8 @@ final class BrowserTab extends LinearLayout {
     }
 
     private void open(HttpUrl url) {
+        dismissSite();
+        site = url;
         hideKeyboard();
         message.setVisibility(GONE);
         web.setVisibility(VISIBLE);
@@ -243,9 +293,21 @@ final class BrowserTab extends LinearLayout {
         }
     }
 
+    private boolean history(int step) {
+        if (web == null || !web.canGoBackOrForward(step)) return false;
+        WebBackForwardList list = web.copyBackForwardList();
+        WebHistoryItem item = list.getItemAtIndex(list.getCurrentIndex() + step);
+        HttpUrl target = item == null ? null : BrowserPolicy.parse(item.getUrl());
+        if (!BrowserPolicy.allowed(target)) return false;
+        dismissSite();
+        site = target;
+        web.goBackOrForward(step);
+        return true;
+    }
+
     boolean back() {
-        if (web == null || !web.canGoBack()) return false;
-        web.goBack();
+        if (pendingSite == null) return history(-1);
+        dismissSite();
         return true;
     }
 
@@ -255,6 +317,7 @@ final class BrowserTab extends LinearLayout {
         if (web == null) return;
         if (active) web.onResume();
         else {
+            dismissSite();
             hideKeyboard();
             web.onPause();
             profile.getCookieManager().flush();
@@ -293,6 +356,8 @@ final class BrowserTab extends LinearLayout {
 
     private void releaseWeb() {
         if (web == null) return;
+        dismissSite();
+        site = null;
         WebView old = web;
         web = null;
         old.stopLoading();
@@ -322,18 +387,26 @@ final class BrowserTab extends LinearLayout {
         }
 
         @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-            return !BrowserPolicy.allowed(BrowserPolicy.parse(request.getUrl().toString()));
+            if (view != web) return true;
+            HttpUrl target = BrowserPolicy.parse(request.getUrl().toString());
+            BrowserPolicy.Navigation action = BrowserPolicy.navigation(
+                    site, target, request.isForMainFrame(), request.getMethod());
+            if (action == BrowserPolicy.Navigation.ASK) offerSite(target);
+            return action != BrowserPolicy.Navigation.ALLOW;
         }
 
         @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
             String url = request.getUrl().toString();
             HttpUrl target = BrowserPolicy.parse(url);
+            // WebView melewati shouldOverrideUrlLoading untuk POST.
+            if (request.isForMainFrame() && BrowserPolicy.navigation(site, target, true, request.getMethod())
+                    != BrowserPolicy.Navigation.ALLOW) return Net.stayOnPage();
             if (target == null) {
                 String scheme = request.getUrl().getScheme();
                 return "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)
                         ? Net.blocked() : null; // Sumber daya internal (data:, blob:).
             }
-            if (BrowserPolicy.isAd(target)) return Net.blocked();
+            if (!request.isForMainFrame() && BrowserPolicy.isAd(target)) return Net.blocked();
             // WebView lama: serahkan permintaan dengan sesi ke Chromium agar SameSite tetap berlaku.
             if (client == null || (!cookieHeaders && cookies.getCookie(url) != null)) return null;
             return Net.fetch(request, client, cookieHeaders);
@@ -341,6 +414,12 @@ final class BrowserTab extends LinearLayout {
 
         @Override public void onPageStarted(WebView view, String url, Bitmap icon) {
             if (view != web) return;
+            if (BrowserPolicy.navigation(site, BrowserPolicy.parse(url), true, "GET")
+                    != BrowserPolicy.Navigation.ALLOW) {
+                view.stopLoading();
+                return;
+            }
+            dismissSite();
             if (!earlyFilter) view.evaluateJavascript(FILTER, null);
             pendingDownload = null;
             transfer.setText("Ke Unduh");
@@ -350,7 +429,10 @@ final class BrowserTab extends LinearLayout {
         }
 
         @Override public void doUpdateVisitedHistory(WebView view, String url, boolean reload) {
-            if (view != web || !BrowserPolicy.allowed(BrowserPolicy.parse(url))) return;
+            HttpUrl target = BrowserPolicy.parse(url);
+            if (view != web || BrowserPolicy.navigation(site, target, true, "GET")
+                    != BrowserPolicy.Navigation.ALLOW) return;
+            if (target.isHttps() && !site.isHttps()) site = target;
             if (!address.hasFocus()) address.setText(url);
             state.edit().putString(profileName, url).apply();
             updateControls();

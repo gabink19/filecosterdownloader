@@ -86,6 +86,7 @@ async function test() {
     assert.equal(page.context().pages().length, 2);
     await tab.close();
     await testTouch(page);
+    await testRedirects(page);
     assert.deepEqual(errors, []);
     console.log('PASS: overlays, scroll, dynamic ads, click traps, login, player, iframe, links, popups, manual cleanup');
   } finally {
@@ -178,3 +179,43 @@ async function testTouch(page) {
   console.log('PASS: trusted touchscreen taps, player, link, nested iframe, stacked and late masks, dialog, custom play');
 }
 test().catch(e => { console.error(e); process.exitCode = 1; });
+
+async function testRedirects(page) {
+  const start = 'https://video.example.org/player';
+  const requests = [];
+  await page.route('**/player', route => route.fulfill({contentType:'text/html', body:`<!doctype html>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <style>button,a{display:block;width:220px;height:60px}</style>
+    <button id="play" aria-label="Play">Play</button>
+    <a id="watch" href="/next">Next</a>
+    <script>
+      window.played = 0;
+      document.addEventListener('click', e => {
+        if(e.target.id==='play') {
+          window.played++;
+          window.open('/jump');
+          const ad = document.createElement('a');
+          ad.href = 'https://unknown.example.net/jump';
+          ad.target = '_blank';
+          ad.click();
+          location.assign('/jump');
+          setTimeout(() => location.replace('https://unknown.example.net/jump'), 70);
+        }
+        if(e.target.id==='watch') location.assign('/jump');
+      }, true);
+    </script>`}));
+  await page.context().route('**/jump', route => {
+    requests.push(route.request().url());
+    return route.fulfill({contentType:'text/html', body:'unwanted redirect'});
+  });
+  await page.goto(start);
+  await page.locator('#play').tap({timeout:4000});
+  await page.waitForTimeout(350);
+  assert.equal(page.url(), start, 'Play should not leave the player');
+  assert.equal(await page.evaluate(() => window.played), 1);
+  assert.equal(page.context().pages().length, 1);
+  await page.locator('#watch').tap({timeout:4000});
+  await page.waitForURL('https://video.example.org/next', {timeout:4000});
+  assert.deepEqual(requests, [], 'No ad navigation should reach the network');
+  console.log('PASS: Play stays on page, synthetic redirects blocked, genuine link follows original URL');
+}

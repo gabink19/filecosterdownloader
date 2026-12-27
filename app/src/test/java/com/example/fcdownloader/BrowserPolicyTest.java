@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import okhttp3.HttpUrl;
 
+import static com.example.fcdownloader.BrowserPolicy.Navigation.*;
 import static org.junit.Assert.*;
 
 public class BrowserPolicyTest {
@@ -65,6 +66,43 @@ public class BrowserPolicyTest {
         for (String path : new String[]{"/popup/login", "/popular", "/content/iklanisasi",
                 "/search?q=/iklan/banner", "/media/player.js", "/file%20video.mp4", "/embed/123"}) {
             assertTrue(path, BrowserPolicy.allowed(BrowserPolicy.parse("https://example.org" + path)));
+        }
+    }
+
+    @Test public void mainPageStaysOnChosenHostEvenForUnknownAdDomains() {
+        HttpUrl site = BrowserPolicy.parse("https://video.example.org/watch");
+        for (String url : new String[]{"https://video.example.org/next", "https://www.video.example.org/"}) {
+            assertEquals(ALLOW, BrowserPolicy.navigation(site, BrowserPolicy.parse(url), true, "GET"));
+        }
+        for (String url : new String[]{"https://promo.example.org/", "https://video.example.org.other.test/",
+                "https://another.test/?from=video.example.org", "https://video.example.org:8081/",
+                "http://video.example.org/", "https://login.example.org/"}) {
+            HttpUrl target = BrowserPolicy.parse(url);
+            assertEquals(url, ASK, BrowserPolicy.navigation(site, target, true, "GET"));
+            assertEquals(url, BLOCK, BrowserPolicy.navigation(site, target, true, "POST"));
+            assertEquals(url, ALLOW, BrowserPolicy.navigation(site, target, false, "GET"));
+        }
+    }
+
+    @Test public void explicitChoiceMovesLockAndInternalFormsAndSecureUpgradesWork() {
+        HttpUrl first = BrowserPolicy.parse("http://example.org/");
+        HttpUrl secure = BrowserPolicy.parse("https://www.example.org/home");
+        HttpUrl chosen = BrowserPolicy.parse("https://other.test/article");
+        assertEquals(ALLOW, BrowserPolicy.navigation(first, secure, true, "GET"));
+        assertEquals(ALLOW, BrowserPolicy.navigation(secure, secure, true, "POST"));
+        assertEquals(ASK, BrowserPolicy.navigation(secure, chosen, true, "GET"));
+        assertEquals(ALLOW, BrowserPolicy.navigation(chosen, chosen, true, "GET"));
+        assertEquals(ASK, BrowserPolicy.navigation(chosen, secure, true, "GET"));
+        assertEquals(BLOCK, BrowserPolicy.navigation(null, chosen, true, "GET"));
+    }
+
+    @Test public void adsAndExternalAppsNeverOfferToLeave() {
+        HttpUrl site = BrowserPolicy.parse("https://video.example.org/");
+        for (String url : new String[]{"https://cdn.doubleclick.net/", "https://video.example.org/ad/banner",
+                "intent://player", "javascript:alert(1)", "market://details", "https://user@other.test/"}) {
+            for (boolean main : new boolean[]{true, false}) {
+                assertEquals(url, BLOCK, BrowserPolicy.navigation(site, BrowserPolicy.parse(url), main, "GET"));
+            }
         }
     }
 
