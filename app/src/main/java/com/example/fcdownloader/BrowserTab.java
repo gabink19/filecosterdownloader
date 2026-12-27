@@ -140,7 +140,8 @@ final class BrowserTab extends LinearLayout {
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
         settings.setGeolocationEnabled(false);
-        settings.setSupportMultipleWindows(true); // Tanpa onCreateWindow, target=_blank juga ditolak.
+        // Buka tautan target="_blank" di tab ini. Pop-up otomatis tetap diblokir.
+        settings.setSupportMultipleWindows(false);
         settings.setJavaScriptCanOpenWindowsAutomatically(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setMediaPlaybackRequiresUserGesture(true);
