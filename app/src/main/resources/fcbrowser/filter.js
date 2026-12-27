@@ -2,6 +2,13 @@
 (() => {
   'use strict';
   if (window.__fcClean || document.contentType !== 'text/html') return;
+  // Jangan mengubah API di halaman perantara atau bingkai verifikasi.
+  const challenge = () => !!window._cf_chl_opt ||
+    document.getElementById('challenge-form')?.matches('form[action*="__cf_chl"]');
+  if (location.hostname === 't.co' || location.origin === 'https://challenges.cloudflare.com' ||
+      location.pathname.startsWith('/cdn-cgi/challenge-platform/') || challenge()) return;
+  const verification = '.cf-turnstile,#challenge-form,iframe[src^="https://challenges.cloudflare.com/"],' +
+    'iframe[src*="captcha"],[name="cf-turnstile-response"]';
   const markers = [
     'ins.adsbygoogle', '[id^="google_ads_"]', '[id^="div-gpt-ad"]', '[id^="aswift_"]',
     '[data-ad-slot]', '[data-ad-client]', '[data-google-query-id]', '[data-ad-unit]',
@@ -14,7 +21,7 @@
   const label = /(?:^|[\s_-])(?:ads?\d*|advert(?:s|isement|ising)?|adsbygoogle|iklan\d*|pop[-_]?(?:under|ads?)|clickunder|(?:floating|sticky|popup|overlay|banner|native|video|bottom|top|slot|interstitial|fixed|anchor|sidebar)(?:ads?|iklan)|(?:ads?|iklan)(?:wrap(?:per)?|unit|space|box|layer|slot|container|overlay|float(?:ing)?|sticky|popup|frame|banner|blocker?popup|vertisement|player))(?=$|[\s_-])/i;
   const keep = 'main,article,form,input,textarea,video,audio,canvas,[contenteditable=true],'+
     '[role=main],[role=navigation],.video-js,.jwplayer,.plyr,iframe[allowfullscreen],'+
-    'iframe[src*="/embed/"],iframe[src*="captcha"],iframe[src*="challenges.cloudflare.com"]';
+    'iframe[src*="/embed/"],' + verification;
   const hidden = new WeakSet();
   const closeAd = /^(?:(?:close|skip)\s+(?:ad|ads|advertisement)|(?:tutup|lewati)\s+iklan)\b/i;
   const candidates = 'div,aside,section,dialog,ins,iframe,a,img,span,footer,object,embed,amp-ad,button,video';
@@ -25,6 +32,8 @@
 
   // Hentikan window.open dari skrip iklan saat pengguna menyentuh halaman atau pemutar.
   // Tautan HTML biasa, termasuk target="_blank", tetap ditangani WebView.
+  const listeners = new AbortController();
+  const signal = listeners.signal;
   const open = window.open;
   const mediaTap = 'video,.jwplayer,.video-js,.plyr,.video-player,.ytp-chrome-bottom,' +
     '.vjs-big-play-button,.jw-icon-playback,.ytp-large-play-button,[data-plyr=play],' +
@@ -51,7 +60,7 @@
       expected = control?.matches('a[href]') && /^https?:$/.test(control.protocol) ? control.href : '';
       playing = !expected && !!event.target.closest?.(mediaTap);
       until = performance.now() + 1500;
-    }, true);
+    }, {capture:true, signal});
   }
   // location.assign/replace dapat dipanggil dari penangkap klik tanpa lapisan DOM.
   // Jaga juga URL perantara pada host yang sama. Kunci host utama tetap ada di WebView.
@@ -59,14 +68,14 @@
     if (!event.cancelable || event.hashChange || event.formData ||
         event.navigationType === 'traverse' || event.navigationType === 'reload') return;
     if (hijack(event.destination.url)) event.preventDefault();
-  });
+  }, {signal});
   // Klik pada anchor yang belum dipasang di DOM tidak melewati listener window.
   const anchorClick = HTMLAnchorElement.prototype.click;
-  HTMLAnchorElement.prototype.click = function () {
+  const guardedClick = function () {
     if (!this.isConnected && hijack(this.href)) return;
     return anchorClick.call(this);
   };
-  window.open = function (url, ...args) {
+  const guardedOpen = function (url, ...args) {
     if (!recent() || !navigator.userActivation?.isActive || !pressed?.isConnected) return null;
     let target;
     try { target = new URL(url, document.baseURI); } catch (_) { return null; }
@@ -75,6 +84,9 @@
     pressed = null;
     return open.call(window, target.href, ...args);
   };
+
+  HTMLAnchorElement.prototype.click = guardedClick;
+  window.open = guardedOpen;
 
   function hide(el) {
     if (el.style.getPropertyValue('display') === 'none' &&
@@ -129,7 +141,7 @@
   const controls = 'video,iframe,button,a[href],' + playerButtons;
   const guarded = 'dialog,[role=dialog],[aria-modal=true],form,[contenteditable=true],' +
     '[inert],[aria-disabled=true],.modal-backdrop,.vjs-control-bar,.jw-controlbar,.plyr__controls,' +
-    'iframe[src*="captcha"],iframe[src*="challenges.cloudflare.com"]';
+    verification;
   const masks = 'div,span,a,aside,section,ins,iframe';
   function clearBackground(css) {
     if (css.backgroundImage !== 'none') return false;
@@ -222,9 +234,10 @@
       event.stopImmediatePropagation();
       event.preventDefault();
     }
-  }, {capture:true, passive:false});
+  }, {capture:true, passive:false, signal});
 
   function check(el, manual) {
+    if (el.closest(verification)) return 0;
     if (hidden.has(el)) return hide(el);
     if (tagged(el) && !protectedContent(el)) return dismiss(el);
     if (el.matches('video,button,' + playerButtons) || el.closest(guarded)) return 0;
@@ -255,16 +268,18 @@
       closeAd.test((close.getAttribute('aria-label') || close.title || close.textContent).trim());
     if (trap || banner || adDialog) return dismiss(el);
     if (manual && (high || fixed(el)) && (link || el.matches('iframe') || el.querySelector('img,iframe')) &&
-        !el.querySelector('nav,article,h1') && el.textContent.trim().length < 250) return dismiss(el);
+        !el.querySelector('nav,article,h1,button,[role=button]') && el.textContent.trim().length < 250) return dismiss(el);
     return 0;
   }
 
   // Periksa hanya bagian DOM yang berubah, sekali per frame. Tidak ada timer pemindaian berkala.
   // Bagi pekerjaan untuk halaman panjang agar WebView sempat memproses ketukan.
   const added = new Set(), changed = new Set();
-  let frame = 0;
+  // Pilihan pengguna berlaku sampai dokumen diganti, termasuk untuk iklan yang dibuat ulang.
+  let frame = 0, manualMode = false;
   function drain() {
     frame = 0;
+    if (stopForChallenge()) return;
     const started = performance.now();
     for (const root of added) {
       if (!root.isConnected || added.has(root.parentElement)) continue;
@@ -277,30 +292,53 @@
       changed.delete(el);
       if (el.isConnected && el.matches(candidates)) {
         if (el.matches(controls)) inView.observe(el);
-        if (!probe(el)) check(el, false);
+        if (!probe(el)) check(el, manualMode);
       }
       if (++processed % 16 === 0 && performance.now() - started >= 6) break;
     }
     if (changed.size) frame = requestAnimationFrame(drain);
   }
-  new MutationObserver(records => {
+  // Penanda halaman challenge bisa muncul sesudah skrip awal dokumen berjalan.
+  function stopForChallenge() {
+    if (signal.aborted) return true;
+    if (!challenge()) return false;
+    listeners.abort();
+    observer.disconnect();
+    inView.disconnect();
+    added.clear();
+    changed.clear();
+    if (window.open === guardedOpen) window.open = open;
+    if (HTMLAnchorElement.prototype.click === guardedClick) HTMLAnchorElement.prototype.click = anchorClick;
+    return true;
+  }
+  const observer = new MutationObserver(records => {
+    if (stopForChallenge()) return;
     for (const change of records) {
       // Spanduk sering diisi sedikit demi sedikit setelah wadahnya terpasang.
-      if (change.target.nodeType === 1) changed.add(change.target);
+      if (change.target.nodeType === 1) {
+        changed.add(change.target);
+        if (manualMode && change.type === 'childList') {
+          let parent = change.target.parentElement;
+          for (let i = 0; parent && i < 3; i++, parent = parent.parentElement) changed.add(parent);
+        }
+      }
       for (const node of change.addedNodes) {
         if (node.nodeType === 1) added.add(node);
       }
     }
     if (!frame && (added.size || changed.size)) frame = requestAnimationFrame(drain);
-  }).observe(document, {subtree:true, childList:true, attributes:true,
+  });
+  observer.observe(document, {subtree:true, childList:true, attributes:true,
     attributeFilter:['id','class','role','style','src','href','data-ad-slot','data-ad-client','data-ad-unit','data-google-query-id','aria-label','title']});
   function scan() {
     if (document.body) added.add(document.body);
     if (!frame) frame = requestAnimationFrame(drain);
   }
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scan, {once:true});
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scan, {once:true, signal});
   else scan();
   window.__fcClean = () => {
+    if (stopForChallenge()) return -1;
+    manualMode = true;
     let count = 0;
     for (const el of document.querySelectorAll(candidates)) {
       if (el.getClientRects().length) count += probe(el) + check(el, true);

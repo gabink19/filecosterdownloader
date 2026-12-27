@@ -78,6 +78,18 @@ async function test() {
     assert.ok(await page.locator('#missed').isVisible());
     assert.equal(await page.evaluate(() => window.__fcClean()), 1);
     await hidden('#missed');
+    await page.evaluate(() => {
+      document.querySelector('#missed').remove();
+      document.body.insertAdjacentHTML('beforeend', `
+        <div class="float" id="replacement"><img>Promo berikutnya</div>
+        <div class="float" id="wrapper"><div><span></span></div></div>
+        <div class="float" id="verify"><div class="cf-turnstile"><img></div></div>`);
+    });
+    await hidden('#replacement');
+    await page.locator('#wrapper span').evaluate(el => el.innerHTML = '<img>Promo baru');
+    await hidden('#wrapper');
+    assert.ok(await page.locator('#verify').isVisible());
+    await page.locator('#verify').evaluate(node => node.remove());
     const opened = page.waitForEvent('popup', {timeout:5000});
     await page.locator('#tab').click({timeout:3000});
     const tab = await opened;
@@ -85,6 +97,7 @@ async function test() {
     assert.equal(tab.url(), 'https://video.example.org/watch');
     assert.equal(page.context().pages().length, 2);
     await tab.close();
+    await testVerification(page);
     await testTouch(page);
     await testRedirects(page);
     await testApprovedMove(page);
@@ -246,4 +259,24 @@ async function testApprovedMove(page) {
   assert.equal(page.url(), destination);
   await page.locator('#ad-slot').waitFor({state:'hidden',timeout:8000});
   console.log('PASS: explicit site change after Play, responsive destination with 6,000 elements');
+}
+
+async function testVerification(page) {
+  for (const url of ['https://challenges.cloudflare.com/test', 'https://t.co/sample',
+    'https://video.example.org/cdn-cgi/challenge-platform/test']) {
+    await page.route(url, route => route.fulfill({contentType:'text/html', body:'<button>Verify</button>'}));
+    await page.goto(url);
+    assert.equal(await page.evaluate(() => typeof window.__fcClean), 'undefined');
+    assert.ok(await page.evaluate(() => window.open.toString().includes('[native code]')));
+  }
+  const url = 'https://video.example.org/verification';
+  await page.route(url, route => route.fulfill({contentType:'text/html', body:`<!doctype html>
+    <script>window._cf_chl_opt={}</script>
+    <div class="ad-popup" style="position:fixed;inset:0"><button>Verify</button></div>`}));
+  await page.goto(url);
+  assert.equal(await page.evaluate(() => window.__fcClean()), -1);
+  assert.ok(await page.evaluate(() => window.open.toString().includes('[native code]')));
+  assert.ok(await page.evaluate(() => HTMLAnchorElement.prototype.click.toString().includes('[native code]')));
+  assert.ok(await page.locator('button').isVisible());
+  console.log('PASS: replacement overlays, protected verification widget and challenge documents');
 }

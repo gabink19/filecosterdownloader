@@ -69,7 +69,7 @@ final class BrowserTab extends LinearLayout {
     private final SharedPreferences state;
     private final Consumer<String> sendLink;
     private final EditText address;
-    private final TextView previous, next, transfer, message, star, reloadButton, library;
+    private final TextView previous, next, transfer, message, star, reloadButton, cleanButton;
     private final BrowserBookmarks bookmarks;
     private final Cache documents;
     private AlertDialog dialog;
@@ -169,7 +169,7 @@ final class BrowserTab extends LinearLayout {
             recoverBrowser();
             return true;
         });
-        library = tool(tools, "Bookmark", "Daftar bookmark", 2, this::toggleBookmarks);
+        cleanButton = tool(tools, "Bersihkan iklan", "Bersihkan iklan melayang", 3, this::cleanPage);
         transfer = tool(tools, "Ke Unduh", "Kirim alamat ke Unduh", 2, this::transferLink);
         transfer.setBackground(new android.graphics.drawable.RippleDrawable(
                 android.content.res.ColorStateList.valueOf(0x334FE3D4),
@@ -222,6 +222,11 @@ final class BrowserTab extends LinearLayout {
         siteBar.setVisibility(VISIBLE);
     }
 
+    private boolean onShortLink() {
+        HttpUrl current = navigation.loading() != null ? navigation.loading() : navigation.visible();
+        return current != null && "t.co".equals(current.host());
+    }
+
     private void offerSite(HttpUrl target, boolean gesture) {
         if (!active || stalled || web.getVisibility() != VISIBLE) return;
         if (pendingSite != null) {
@@ -230,6 +235,7 @@ final class BrowserTab extends LinearLayout {
             dismissSite();
         }
         // Pengalihan ke host lain masih perlu persetujuan, termasuk saat sedang memuat.
+        boolean fromShortLink = onShortLink();
         if (navigation.loading() != null) cancelOpening();
         if (BrowserShortLink.matches(target)) {
             if (gesture) resolveLink(target);
@@ -239,7 +245,7 @@ final class BrowserTab extends LinearLayout {
                 showDestination(target, "Tautan pendek t.co", "Tetap", "Periksa");
                 siteBar.postDelayed(expireSite, 12000);
             }
-        } else confirmSite(target, true);
+        } else confirmSite(target, !fromShortLink);
     }
 
     private void confirmSite(HttpUrl target, boolean expire) {
@@ -264,8 +270,8 @@ final class BrowserTab extends LinearLayout {
 
             @Override public void onResponse(Call call, Response response) {
                 try (Response closeable = response) {
-                    HttpUrl target = BrowserShortLink.destination(closeable);
-                    post(() -> finishLookup(call, target));
+                    BrowserShortLink.Result result = BrowserShortLink.inspect(closeable);
+                    post(() -> finishLookup(call, result));
                 } catch (IOException e) {
                     onFailure(call, e);
                 }
@@ -273,17 +279,30 @@ final class BrowserTab extends LinearLayout {
         });
     }
 
-    private void finishLookup(Call call, HttpUrl target) {
+    private void finishLookup(Call call, BrowserShortLink.Result result) {
         if (call == null || resolving != call) return;
         removeCallbacks(resolveTimeout);
         resolving = null;
-        if (target == null) {
-            call.cancel();
-            retrySite = true;
-            showDestination(pendingSite, "Tujuan t.co tidak tersedia", "Tutup", "Coba lagi");
-            return;
+        if (result == null) call.cancel();
+        BrowserShortLink.Outcome outcome = result == null ? BrowserShortLink.Outcome.WEBVIEW : result.outcome;
+        switch (outcome) {
+            case DESTINATION:
+                confirmSite(result.target, false);
+                break;
+            case MISSING:
+                showDestination(pendingSite, "Tautan t.co tidak ditemukan", "Tutup", null);
+                break;
+            case BLOCKED:
+                showDestination(pendingSite, "Tujuan t.co diblokir", "Tutup", null);
+                break;
+            default:
+                // Lanjut hanya membuka t.co lewat HTTPS. Host tujuan tetap perlu persetujuan.
+                pendingSite = call.request().url();
+                retrySite = true;
+                showDestination(pendingSite, outcome == BrowserShortLink.Outcome.VERIFY
+                        ? "Verifikasi Cloudflare di t.co" : "Buka t.co di Browser?",
+                        "Tutup", "Lanjut");
         }
-        confirmSite(target, false);
     }
 
     private void dismissSite() {
@@ -313,7 +332,8 @@ final class BrowserTab extends LinearLayout {
             showLoading();
             return;
         }
-        boolean restore = retrySite || navigation.loading() != null;
+        // Pengalihan HTTP pertama bisa meminta konfirmasi sebelum halaman apa pun tampil.
+        boolean restore = retrySite || navigation.loading() != null || navigation.visible() == null;
         if (navigation.loading() != null) {
             cancelOpening();
             web.stopLoading();
@@ -479,7 +499,7 @@ final class BrowserTab extends LinearLayout {
     }
 
     private void open(HttpUrl url, boolean retry) {
-        if (BrowserShortLink.matches(url)) {
+        if (!retry && BrowserShortLink.matches(url)) {
             if (navigation.loading() != null) {
                 cancelOpening();
                 web.stopLoading();
@@ -511,11 +531,11 @@ final class BrowserTab extends LinearLayout {
     private void cleanPage() {
         if (web.getVisibility() != VISIBLE) return;
         WebView owner = web;
-        owner.evaluateJavascript("typeof window.__fcClean === 'function' ? window.__fcClean() : 0", result -> {
+        owner.evaluateJavascript("typeof window.__fcClean === 'function' ? window.__fcClean() : -1", result -> {
             if (web != owner || !active) return;
-            String text = result != null && result.matches("[1-9][0-9]*")
-                    ? "Lapisan disembunyikan. Muat ulang untuk mengembalikan tampilan."
-                    : "Tidak ada lapisan iklan tambahan yang terdeteksi.";
+            String text = result != null && result.matches("[0-9]+")
+                    ? "Pembersihan iklan aktif sampai halaman dimuat ulang."
+                    : "Pembersihan tidak tersedia di halaman ini.";
             Toast.makeText(getContext(), text, Toast.LENGTH_SHORT).show();
         });
     }
@@ -539,12 +559,12 @@ final class BrowserTab extends LinearLayout {
         star.setTextColor(saved ? Ui.AMBER : Ui.ION);
         star.setContentDescription(saved ? "Edit bookmark halaman ini" : "Simpan bookmark");
         star.setEnabled(!listing && current != null);
-        library.setTextColor(listing ? Ui.AMBER : Ui.ION);
+        cleanButton.setEnabled(!listing && current != null);
         previous.setEnabled(listing ? navigation.visible() != null : web.canGoBack());
         next.setEnabled(!listing && web.canGoForward());
         reloadButton.setEnabled(!listing && (navigation.visible() != null || navigation.loading() != null || retrySite));
         transfer.setEnabled(pendingDownload != null || (!listing && current != null));
-        for (TextView item : new TextView[]{previous, next, transfer, star, reloadButton}) {
+        for (TextView item : new TextView[]{previous, next, transfer, star, reloadButton, cleanButton}) {
             item.setAlpha(item.isEnabled() ? 1f : 0.35f);
         }
     }
@@ -558,12 +578,7 @@ final class BrowserTab extends LinearLayout {
         updateControls();
     }
 
-    private void toggleBookmarks() {
-        if (bookmarks.getVisibility() == VISIBLE) {
-            dismissSite();
-            closeBookmarks();
-            return;
-        }
+    private void openBookmarks() {
         if (navigation.loading() != null) {
             cancelOpening();
             web.stopLoading();
@@ -636,10 +651,8 @@ final class BrowserTab extends LinearLayout {
         hideKeyboard();
         HttpUrl page = web.getVisibility() == VISIBLE ? currentPage() : null;
         java.util.LinkedHashMap<String, Runnable> actions = new java.util.LinkedHashMap<>();
-        if (page != null) {
-            actions.put("Salin alamat", () -> copyAddress(page));
-            actions.put("Bersihkan iklan melayang", this::cleanPage);
-        }
+        if (bookmarks.getVisibility() != VISIBLE) actions.put("Bookmark", this::openBookmarks);
+        if (page != null) actions.put("Salin alamat", () -> copyAddress(page));
         actions.put("Hapus cache", this::confirmCache);
         actions.put("Hapus sesi", this::confirmClear);
         String[] items = actions.keySet().toArray(new String[0]);
@@ -795,11 +808,14 @@ final class BrowserTab extends LinearLayout {
 
         @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             if (view != web) return true;
-            HttpUrl target = BrowserPolicy.parse(request.getUrl().toString());
+            String url = request.getUrl().toString();
+            if (!request.isForMainFrame() && ("about:blank".equals(url) || "about:srcdoc".equals(url)))
+                return false;
+            HttpUrl target = BrowserPolicy.parse(url);
             BrowserPolicy.Navigation action = navigation.decide(
                     target, request.isForMainFrame(), request.getMethod());
             if (action == BrowserPolicy.Navigation.ASK &&
-                    (navigation.loading() == null || request.isRedirect() || request.hasGesture()))
+                    (navigation.loading() == null || request.isRedirect() || request.hasGesture() || onShortLink()))
                 offerSite(target, request.hasGesture());
             return action != BrowserPolicy.Navigation.ALLOW;
         }
@@ -881,8 +897,20 @@ final class BrowserTab extends LinearLayout {
 
         @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
             if (view != web || !request.isForMainFrame() || navigation.loading() == null) return;
-            if (navigation.accepts(BrowserPolicy.parse(request.getUrl().toString())))
-                failOpening("Halaman gagal dimuat");
+            if (!navigation.accepts(BrowserPolicy.parse(request.getUrl().toString()))) return;
+            switch (error.getErrorCode()) {
+                case ERROR_FAILED_SSL_HANDSHAKE:
+                    failOpening("Koneksi aman ke situs gagal");
+                    break;
+                case ERROR_HOST_LOOKUP:
+                    failOpening("Alamat situs tidak ditemukan oleh DNS");
+                    break;
+                case ERROR_TIMEOUT:
+                    failOpening("Waktu muat habis");
+                    break;
+                default:
+                    failOpening("Halaman gagal dimuat");
+            }
         }
 
         @Override public void onPageFinished(WebView view, String url) {

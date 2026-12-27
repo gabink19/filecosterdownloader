@@ -31,15 +31,35 @@ final class BrowserShortLink {
                 .fragment(null).build()).build();
     }
 
-    static HttpUrl destination(Response response) throws IOException {
+    enum Outcome { DESTINATION, VERIFY, WEBVIEW, MISSING, BLOCKED }
+
+    static final class Result {
+        final Outcome outcome;
+        final HttpUrl target;
+
+        Result(Outcome outcome, HttpUrl target) {
+            this.outcome = outcome;
+            this.target = target;
+        }
+    }
+
+    static Result inspect(Response response) throws IOException {
+        if (Net.isChallenge(response)) return new Result(Outcome.VERIFY, null);
+        if (response.code() == 404 || response.code() == 410)
+            return new Result(Outcome.MISSING, null);
         String raw;
         if (response.isRedirect()) raw = response.header("Location");
         else if (response.code() == 200 && response.body() != null)
             raw = fromHtml(response.peekBody(32768).string());
-        else return null;
+        else raw = null;
+        // Tanpa pengalihan yang dikenali, biarkan pengguna membuka halaman interaktif
+        // di profil WebView. Tujuan yang sudah diketahui berbahaya tetap ditolak.
+        if (raw == null) return new Result(Outcome.WEBVIEW, null);
         HttpUrl target = BrowserPolicy.parse(raw);
         // Jangan ikuti putaran t.co atau melewati daftar blokir.
-        return BrowserPolicy.allowed(target) && !"t.co".equals(target.host()) ? target : null;
+        if (!BrowserPolicy.allowed(target) || "t.co".equals(target.host()))
+            return new Result(Outcome.BLOCKED, null);
+        return new Result(Outcome.DESTINATION, target);
     }
 
     private static String fromHtml(String html) {

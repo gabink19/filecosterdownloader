@@ -17,14 +17,19 @@ import static org.junit.Assert.*;
 
 public class BrowserPolicyTest {
     private HttpUrl shortDestination(int status, String answer) throws Exception {
+        return shortResult(status, answer, false).target;
+    }
+
+    private BrowserShortLink.Result shortResult(int status, String answer, boolean challenge) throws Exception {
         Response.Builder reply = new Response.Builder()
                 .request(BrowserShortLink.request(HttpUrl.get("http://t.co/Example123?s=2#top")))
                 .protocol(Protocol.HTTP_1_1).message("test").code(status);
+        if (challenge) reply.header("CF-Mitigated", "challenge");
         if (status >= 300) reply.header("Location", answer);
         try (Response response = reply.body(ResponseBody.create(answer, null)).build()) {
             assertEquals("https://t.co/Example123?s=2", response.request().url().toString());
             assertNull(response.request().header("Cookie"));
-            return BrowserShortLink.destination(response);
+            return BrowserShortLink.inspect(response);
         }
     }
 
@@ -51,6 +56,19 @@ public class BrowserPolicyTest {
         }
         assertNull(shortDestination(200, "<a href='https://example.org/'>Continue</a>"));
         assertNull(shortDestination(403, "https://example.org/"));
+    }
+
+    @Test public void distinguishesInteractiveShortLinksFromMissingOrBlockedLinks() throws Exception {
+        assertEquals(BrowserShortLink.Outcome.VERIFY,
+                shortResult(403, "Just a moment", true).outcome);
+        assertEquals(BrowserShortLink.Outcome.VERIFY,
+                shortResult(200, "<meta http-equiv='refresh' content='0;URL=https://example.org/'>", true).outcome);
+        assertEquals(BrowserShortLink.Outcome.WEBVIEW, shortResult(403, "", false).outcome);
+        assertEquals(BrowserShortLink.Outcome.WEBVIEW, shortResult(200, "<script></script>", false).outcome);
+        for (int status : new int[]{404, 410})
+            assertEquals(BrowserShortLink.Outcome.MISSING, shortResult(status, "", false).outcome);
+        for (String url : new String[]{"https://doubleclick.net/", "javascript:alert(1)", "https://t.co/loop"})
+            assertEquals(BrowserShortLink.Outcome.BLOCKED, shortResult(302, url, false).outcome);
     }
 
     @Test public void normalizesAddressesAndSearches() {

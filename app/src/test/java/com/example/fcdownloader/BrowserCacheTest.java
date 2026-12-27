@@ -34,6 +34,7 @@ public class BrowserCacheTest {
             if (path.equals("/private")) policy = "private, max-age=300";
             if (path.equals("/no-store")) policy += ", no-store";
             if (path.equals("/expired")) policy = "public, max-age=0";
+            if (path.equals("/challenge")) exchange.getResponseHeaders().set("cf-mitigated", "challenge");
             if (path.equals("/session")) exchange.getResponseHeaders().set("Set-Cookie", "test=1");
             exchange.getResponseHeaders().set("Cache-Control", policy);
             exchange.getResponseHeaders().set("Content-Type", path.equals("/video") ? "video/mp4" : "text/html; charset=utf-8");
@@ -85,7 +86,7 @@ public class BrowserCacheTest {
     }
 
     @Test public void ignoresQueriesCookiesPrivateExpiredAndMediaResponses() throws Exception {
-        for (String path : new String[]{"/?q=1", "/session", "/private", "/expired", "/no-store", "/video"})
+        for (String path : new String[]{"/?q=1", "/session", "/private", "/expired", "/no-store", "/video", "/challenge"})
             assertNotEquals(path, get(client, path, null), get(client, path, null));
     }
 }

@@ -11,10 +11,15 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inspector.WindowInspector;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.TextView;
 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
@@ -56,6 +61,9 @@ public final class BrowserSmokeRunner extends Instrumentation {
                     Response.Builder reply = new Response.Builder().request(chain.request())
                             .protocol(Protocol.HTTP_1_1).message("test");
                     if (path.equals("/slow")) SystemClock.sleep(1400);
+                    if (path.equals("/verify"))
+                        return reply.code(403).header("cf-mitigated", "challenge")
+                                .body(ResponseBody.create("", null)).build();
                     if (path.equals("/missing"))
                         return reply.code(404).body(ResponseBody.create("", null)).build();
                     if (path.equals("/html"))
@@ -102,11 +110,13 @@ public final class BrowserSmokeRunner extends Instrumentation {
                 return true;
             });
             tapLabel("Buka");
-            tapLabel("Coba lagi");
+            await("missing link", () -> find(app.browser, TextView.class, "Tautan t.co tidak ditemukan") != null);
             tapLabel("Tutup");
-            waitPage("source");
+            shortAnchor("verify");
             tapControl("A");
-            tapLabel("Tetap");
+            await("challenge offered", () -> find(app.browser, TextView.class, "Verifikasi Cloudflare di t.co") != null
+                    && find(app.browser, TextView.class, "Lanjut") != null);
+            checkInteractiveRedirect();
             checkBookmarks();
             result.putString("stream", "PASS_BROWSER_SWITCH: 3 round trips, t.co, touch, tabs, back, bookmarks, cache and session");
             finish(Activity.RESULT_OK, result);
@@ -117,6 +127,43 @@ public final class BrowserSmokeRunner extends Instrumentation {
                     + e.getClass().getSimpleName() + " " + detail);
             finish(Activity.RESULT_CANCELED, result);
         }
+    }
+
+    private void checkInteractiveRedirect() throws Exception {
+        // Sajikan halaman interaktif lokal di URL pengujian tanpa menghubungi t.co.
+        WebView current = web();
+        WebViewClient original = onUi(current::getWebViewClient);
+        onUi(() -> {
+            current.setWebViewClient(new WebViewClient() {
+                @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                    if (!"https://t.co/verify".equals(request.getUrl().toString())) return Net.blocked();
+                    WebResourceResponse blocked = original.shouldInterceptRequest(view, request);
+                    if (blocked != null) return blocked;
+                    String html = "<!doctype html><meta name='viewport' content='width=device-width'>"
+                            + "<title>verify</title><button style='width:100%;height:40vh' "
+                            + "onclick=\"location.replace('" + LANDING + "')\">Continue</button>";
+                    return new WebResourceResponse("text/html", "utf-8",
+                            new ByteArrayInputStream(html.getBytes(StandardCharsets.UTF_8)));
+                }
+
+                @Override public void onPageCommitVisible(WebView view, String url) {
+                    original.onPageCommitVisible(view, url);
+                }
+
+                @Override public void onPageFinished(WebView view, String url) {
+                    original.onPageFinished(view, url);
+                }
+            });
+            return true;
+        });
+        tapLabel("Lanjut");
+        waitPage("verify");
+        onUi(() -> { current.setWebViewClient(original); return true; });
+        tapControl("BUTTON");
+        await("confirm after verification", () -> find(app.browser, TextView.class, LANDING) != null
+                && "verify".equals(current.getTitle()));
+        tapLabel("Pindah");
+        waitPage("destination");
     }
 
     private void checkBookmarks() throws Exception {
@@ -131,8 +178,10 @@ public final class BrowserSmokeRunner extends Instrumentation {
             TextView star = find(app.browser, TextView.class, "☆");
             return star != null && star.isEnabled();
         });
+        tapLabel("Bersihkan iklan");
         tapLabel("☆");
-        tapLabel("Bookmark");
+        tapLabel("⋮");
+        tapDialog("Bookmark");
         await("saved title", () -> find(app.browser, TextView.class, "destination") != null);
         tapLabel("Edit");
         await("edit dialog", () -> dialogView(EditText.class, null) != null);

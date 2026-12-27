@@ -45,7 +45,7 @@ final class BrowserCache {
 
     private static boolean cacheable(Response r) {
         CacheControl policy = r.cacheControl();
-        return r.code() == 200 && policy.isPublic() && !policy.isPrivate()
+        return r.code() == 200 && !Net.isChallenge(r) && policy.isPublic() && !policy.isPrivate()
                 && policy.maxAgeSeconds() > 0 && !policy.noStore() && !policy.noCache()
                 && r.header("Set-Cookie") == null && r.header("Set-Cookie2") == null
                 && r.header("Content-Disposition") == null

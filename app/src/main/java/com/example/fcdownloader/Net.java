@@ -67,6 +67,10 @@ final class Net {
         return path != null && path.startsWith("/cdn-cgi/challenge-platform/");
     }
 
+    static boolean isChallenge(Response response) {
+        return "challenge".equalsIgnoreCase(response.header("cf-mitigated"));
+    }
+
     private Net() { }
 
     private static synchronized Dns resolver() throws UnknownHostException {
@@ -207,7 +211,7 @@ final class Net {
         Uri u = req.getUrl();
         String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
         if (!scheme.equals("http") && !scheme.equals("https")) return null;
-        if (isCloudflareChallengeHost(u)) return null;
+        if (isVerificationResource(u)) return null;
         Response r = null;
         try {
             Request.Builder rb = new Request.Builder().url(u.toString()).method(method, null);
@@ -234,7 +238,8 @@ final class Net {
                     if (BrowserPolicy.allowed(next)) return null;
                     return req.isForMainFrame() ? stayOnPage() : blocked();
                 }
-                if ((!cookieHeaders && r.header("Set-Cookie") != null) || r.code() == 401
+                // Muat challenge dari awal melalui Chromium agar sesi dan jaringan konsisten.
+                if (isChallenge(r) || (!cookieHeaders && r.header("Set-Cookie") != null) || r.code() == 401
                         || r.header("Content-Disposition", "").toLowerCase(Locale.ROOT).contains("attachment")) {
                     r.close();
                     return null;
