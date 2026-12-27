@@ -45,6 +45,29 @@ public class BrowserPolicyTest {
         }
     }
 
+    @Test public void bundledFilterBlocksExactHostsNotTheirNeighbors() {
+        assertFalse(BrowserPolicy.filterScript().isEmpty());
+        for (String host : new String[]{"api4.1mobile.com", "iad.g.163.com", "ANALYTICS.163.com."}) {
+            assertFalse(host, BrowserPolicy.allowed(BrowserPolicy.parse("https://" + host + "/")));
+        }
+        for (String host : new String[]{"163.com", "localhost", "api4.1mobile.com.example.org",
+                "example.org", "cdn.1mobile.com", "youtube.com", "github.com"}) {
+            assertTrue(host, BrowserPolicy.allowed(BrowserPolicy.parse("https://" + host + "/")));
+        }
+    }
+
+    @Test public void filtersAdOverlaysAndEncodedPathsWithoutBlockingContent() {
+        for (String path : new String[]{"/script/pop-under.js", "/iklan/frame", "/%61ds/banner",
+                "/assets/adOverlay.js", "/img/banner_ads.png", "/media/ad-popup.html"}) {
+            assertFalse(path, BrowserPolicy.allowed(BrowserPolicy.parse("https://example.org" + path)));
+        }
+        assertFalse(BrowserPolicy.allowed(BrowserPolicy.parse("https://cdn.highperformanceformat.com/a.js")));
+        for (String path : new String[]{"/popup/login", "/popular", "/content/iklanisasi",
+                "/search?q=/iklan/banner", "/media/player.js", "/file%20video.mp4", "/embed/123"}) {
+            assertTrue(path, BrowserPolicy.allowed(BrowserPolicy.parse("https://example.org" + path)));
+        }
+    }
+
     @Test public void dnsCachesSuccessAndRetriesAfterFailure() throws Exception {
         AtomicInteger calls = new AtomicInteger();
         Net.CachingDns dns = new Net.CachingDns(host -> {

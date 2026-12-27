@@ -1,5 +1,10 @@
 package com.example.fcdownloader;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
@@ -21,16 +26,56 @@ final class BrowserPolicy {
             "tsyndicate.com", "hilltopads.com", "hilltopads.net", "clickadu.com", "adcash.com",
             "a-ads.com", "monetag.com", "onclicka.com", "onclickalgo.com", "richads.com",
             "galaksion.com", "ad-maven.com", "bidvertiser.com", "ad-delivery.net",
-            "adspyglass.com", "adbrn.com", "adexchangegate.com", "adhigh.net"));
+            "adspyglass.com", "adbrn.com", "adexchangegate.com", "adhigh.net", "adsterra.net",
+            "effectivegatecpm.com", "highperformanceformat.com", "topcreativeformat.com",
+            "profitablecpmrate.com", "profitableratecpm.com", "highcpmrevenuegate.com",
+            "revenuecpmgate.com", "highcpmgate.com", "highrevenuegate.com", "highrevenuenetwork.com",
+            "directcpmfwr.com", "popads.com", "onclkds.com", "onclckbn.com", "onclickads.net",
+            "onclickperformance.com", "propellerads.net", "push.house", "pushground.com",
+            "adsterratools.com", "realsrv.com", "exdynsrv.com", "adtng.com", "adcolony.com",
+            "admob.com", "adpushup.com", "adnow.com", "popmyads.com", "popunderjs.com",
+            "adskeeper.co.uk"));
     private static final Pattern AD_HOST = Pattern.compile(
             "^(?:ads?\\d*|adserver\\d*|adservice|popunder|adclick|adnetwork|adtech)\\..+");
     private static final Pattern AD_PATH = Pattern.compile(
             "/(?:ads?|adsbygoogle|adserver|advertising|adverts?|adservice|popunder|clickunder|"
-            + "popads|prebid|preroll|pre-roll|vast|vpaid)(?:[/_.-]|$)", Pattern.CASE_INSENSITIVE);
+            + "popads|popcash|prebid|preroll|pre-roll|vast|vpaid|iklan|banners?[-_]ads?|"
+            + "ads?[-_]?(?:overlay|popup|banner|frame|manager|scripts?|player|network|rotator)|"
+            + "pop[-_]?(?:under|ads?)|clickadu|adsterra|exoclick|juicyads|propellerads|monetag)(?:[/_.-]|$)", Pattern.CASE_INSENSITIVE);
     private static final Pattern SCHEME = Pattern.compile("^[a-zA-Z][a-zA-Z0-9+.-]*:");
     private static final Pattern HOST_PORT = Pattern.compile("^[\\w.-]+:\\d{1,5}(?:[/?#].*)?$");
 
     private BrowserPolicy() { }
+
+    // Daftar AdAway berisi nama host tertentu. Jangan perluas ke domain induk atau CDN tetangga.
+    private static final class HostList {
+        static final Set<String> EXACT = new HashSet<>(8192);
+        static {
+            try (BufferedReader in = resource("adaway.txt")) {
+                String host;
+                while ((host = in.readLine()) != null) {
+                    if (!host.isEmpty() && !host.startsWith("#")) EXACT.add(host);
+                }
+            } catch (IOException ignored) { /* Aturan bawaan tetap aktif. */ }
+        }
+    }
+
+    private static BufferedReader resource(String name) throws IOException {
+        InputStream stream = BrowserPolicy.class.getResourceAsStream("/fcbrowser/" + name);
+        if (stream == null) throw new IOException(name);
+        return new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8));
+    }
+
+    static String filterScript() {
+        try (BufferedReader in = resource("filter.js")) {
+            StringBuilder js = new StringBuilder();
+            String line;
+            while ((line = in.readLine()) != null) js.append(line).append('\n');
+            return js.toString();
+        } catch (IOException ignored) {
+            return "";
+        }
+    }
 
     static HttpUrl parse(String url) {
         if (url == null || url.indexOf('\\') >= 0) return null;
@@ -56,7 +101,14 @@ final class BrowserPolicy {
     static boolean isAd(HttpUrl url) {
         String host = url.host();
         if (host.endsWith(".")) host = host.substring(0, host.length() - 1);
-        if (AD_HOST.matcher(host).matches() || AD_PATH.matcher(url.encodedPath()).find()) return true;
+        if (HostList.EXACT.contains(host) || AD_HOST.matcher(host).matches()) return true;
+        String path = url.encodedPath();
+        if (AD_PATH.matcher(path).find()) return true;
+        if (path.indexOf('%') >= 0) {
+            for (String part : url.pathSegments()) {
+                if (AD_PATH.matcher("/" + part).find()) return true;
+            }
+        }
         while (true) {
             if (AD_DOMAINS.contains(host)) return true;
             int dot = host.indexOf('.');

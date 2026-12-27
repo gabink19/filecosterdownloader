@@ -23,6 +23,7 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.webkit.Profile;
 import androidx.webkit.WebSettingsCompat;
@@ -31,6 +32,7 @@ import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
 import java.net.UnknownHostException;
+import java.util.Collections;
 import java.util.function.Consumer;
 
 import okhttp3.HttpUrl;
@@ -46,6 +48,7 @@ final class BrowserTab extends LinearLayout {
         }
     };
 
+    private static final String FILTER = BrowserPolicy.filterScript();
     private final String profileName;
     private final SharedPreferences state;
     private final Consumer<String> sendLink;
@@ -103,6 +106,7 @@ final class BrowserTab extends LinearLayout {
         previous = tool(tools, "←", "Kembali", 1, this::back);
         next = tool(tools, "→", "Maju", 1, () -> web.goForward());
         tool(tools, "↻", "Muat ulang", 1, () -> web.reload());
+        tool(tools, "Bersihkan", "Singkirkan iklan melayang di halaman ini", 2, this::cleanPage);
         transfer = tool(tools, "Ke Unduh", "Kirim alamat ke Unduh", 2, this::transferLink);
         tool(tools, "Hapus sesi", "Hapus sesi browser", 2, this::confirmClear);
         addView(tools);
@@ -119,6 +123,10 @@ final class BrowserTab extends LinearLayout {
     private TextView tool(LinearLayout row, String label, String description, int weight, Runnable action) {
         TextView item = Ui.text(getContext(), label, weight == 1 ? 22 : 13, Ui.ION, Ui.MEDIUM);
         item.setGravity(Gravity.CENTER);
+        if (weight > 1 && android.os.Build.VERSION.SDK_INT >= 26) {
+            item.setMaxLines(1);
+            item.setAutoSizeTextTypeUniformWithConfiguration(9, 13, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+        }
         item.setContentDescription(description);
         item.setFocusable(true);
         item.setOnClickListener(v -> { if (web != null) action.run(); });
@@ -158,7 +166,9 @@ final class BrowserTab extends LinearLayout {
             network = null;
         }
         profile.getServiceWorkerController().setServiceWorkerClient(WORKER_FILTER);
-        web.setWebViewClient(new PageClient(network, cookies, supportsCookies));
+        boolean earlyFilter = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT);
+        if (earlyFilter) WebViewCompat.addDocumentStartJavaScript(web, FILTER, Collections.singleton("*"));
+        web.setWebViewClient(new PageClient(network, cookies, supportsCookies, earlyFilter));
         web.setWebChromeClient(new Chrome());
         WebView owner = web;
         web.setDownloadListener((url, ua, disposition, mime, length) -> {
@@ -205,6 +215,18 @@ final class BrowserTab extends LinearLayout {
         requestFocus();
         InputMethodManager keyboard = getContext().getSystemService(InputMethodManager.class);
         if (keyboard != null) keyboard.hideSoftInputFromWindow(getWindowToken(), 0);
+    }
+
+    private void cleanPage() {
+        if (web.getVisibility() != VISIBLE) return;
+        WebView owner = web;
+        owner.evaluateJavascript("typeof window.__fcClean === 'function' ? window.__fcClean() : 0", result -> {
+            if (web != owner || !active) return;
+            String text = result != null && result.matches("[1-9][0-9]*")
+                    ? "Lapisan disembunyikan. Muat ulang untuk mengembalikan tampilan."
+                    : "Tidak ada lapisan iklan tambahan yang terdeteksi.";
+            Toast.makeText(getContext(), text, Toast.LENGTH_SHORT).show();
+        });
     }
 
     private void transferLink() {
@@ -290,9 +312,10 @@ final class BrowserTab extends LinearLayout {
     private final class PageClient extends WebViewClient {
         private final OkHttpClient client;
         private final CookieManager cookies;
-        private final boolean cookieHeaders;
+        private final boolean cookieHeaders, earlyFilter;
 
-        PageClient(OkHttpClient client, CookieManager cookies, boolean cookieHeaders) {
+        PageClient(OkHttpClient client, CookieManager cookies, boolean cookieHeaders, boolean earlyFilter) {
+            this.earlyFilter = earlyFilter;
             this.client = client;
             this.cookies = cookies;
             this.cookieHeaders = cookieHeaders;
@@ -318,6 +341,7 @@ final class BrowserTab extends LinearLayout {
 
         @Override public void onPageStarted(WebView view, String url, Bitmap icon) {
             if (view != web) return;
+            if (!earlyFilter) view.evaluateJavascript(FILTER, null);
             pendingDownload = null;
             transfer.setText("Ke Unduh");
             transfer.setContentDescription("Kirim alamat ke Unduh");
@@ -335,10 +359,7 @@ final class BrowserTab extends LinearLayout {
         @Override public void onPageFinished(WebView view, String url) {
             if (view != web) return;
             updateControls();
-            view.evaluateJavascript("(()=>{if(!document.head)return;const s=document.createElement('style');"
-                    + "s.textContent='ins.adsbygoogle,[id^=\"google_ads_iframe\"],.ad-banner,.ad-container,"
-                    + ".ad-slot,.popunder,[data-ad-slot]{display:none!important}';"
-                    + "document.head.appendChild(s)})()", null);
+            if (!earlyFilter) view.evaluateJavascript(FILTER, null);
         }
     }
 
